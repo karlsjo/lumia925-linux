@@ -20,12 +20,15 @@ AUTH = os.path.join(CONF_DIR, "auth.json")
 MPV_SOCK = "/tmp/lumia-emby-mpv.sock"
 VIDEO_TYPES = {"Movie", "Episode", "Video", "MusicVideo", "Trailer"}
 CSS = b"""
-* { font-size: 17px; }
-.title { font-size: 20px; font-weight: bold; }
-.row { padding: 14px 10px; }
-.sub { font-size: 14px; opacity: 0.7; }
-.np { background: alpha(@theme_selected_bg_color, 0.25); padding: 6px; }
-.big button { min-height: 56px; min-width: 72px; font-size: 22px; }
+* { font-size: 26px; }
+.title { font-size: 30px; font-weight: bold; }
+.row { padding: 24px 14px; }
+.sub { font-size: 20px; opacity: 0.7; }
+.np { background: alpha(@theme_selected_bg_color, 0.25); padding: 8px; }
+.np label { font-size: 26px; }
+.big button { min-height: 96px; min-width: 96px; }
+.big button label { font-size: 44px; }
+entry { min-height: 64px; }
 """
 
 
@@ -106,18 +109,25 @@ class Emby:
             "ParentId": parent_id, "SortBy": "IsFolder,SortName", "SortOrder": "Ascending",
             "Fields": "RunTimeTicks,ProductionYear,ChildCount,IndexNumber", "Limit": 500}).get("Items", [])
 
+    def media_source_id(self, item_id):
+        """Emby 4.9 media sources have their own ids (e.g. "mediasource_21787")."""
+        it = self.req("/Users/%s/Items/%s" % (self.user_id, item_id))
+        srcs = it.get("MediaSources") or []
+        return srcs[0].get("Id", item_id) if srcs else item_id
+
     def video_url(self, item_id):
         return self.server.rstrip("/") + "/Videos/%s/master.m3u8?" % item_id + urllib.parse.urlencode({
-            "MediaSourceId": item_id, "DeviceId": self.device_id, "PlaySessionId": uuid.uuid4().hex,
+            "MediaSourceId": self.media_source_id(item_id), "DeviceId": self.device_id,
+            "PlaySessionId": uuid.uuid4().hex,
             "VideoCodec": "h264", "AudioCodec": "aac", "Profile": "main", "Level": "31",
             "MaxWidth": 768, "MaxHeight": 576, "VideoBitrate": 1500000, "AudioBitrate": 128000,
             "MaxAudioChannels": 2, "SegmentContainer": "ts", "api_key": self.token})
 
     def audio_url(self, item_id):
-        return self.server.rstrip("/") + "/Audio/%s/universal?" % item_id + urllib.parse.urlencode({
-            "UserId": self.user_id, "DeviceId": self.device_id, "MaxStreamingBitrate": 320000,
-            "Container": "mp3,aac,m4a,flac,ogg,opus,wav", "TranscodingContainer": "mp3",
-            "TranscodingProtocol": "http", "AudioCodec": "mp3", "api_key": self.token})
+        # the original file (mpv plays mp3/flac/aac/ogg/opus); /Audio/{id}/universal returns HTTP 500
+        # on Emby 4.9
+        return self.server.rstrip("/") + "/Audio/%s/stream?" % item_id + urllib.parse.urlencode({
+            "static": "true", "DeviceId": self.device_id, "api_key": self.token})
 
 
 def discover(timeout=2.0):
@@ -217,6 +227,7 @@ class App(Gtk.Window):
         self.np_time.get_style_context().add_class("sub")
         btns = Gtk.Box(spacing=6, homogeneous=True)
         btns.get_style_context().add_class("big")
+        btns.set_margin_end(84)     # keep clear of Onboard's keyboard icon (bottom right corner)
         for lbl, cb in (("⏮", lambda *_: self.player.cmd("playlist-prev")),
                         ("⏯", lambda *_: self.player.cmd("cycle", "pause")),
                         ("⏭", lambda *_: self.player.cmd("playlist-next")),
@@ -378,8 +389,15 @@ class App(Gtk.Window):
             audio = [i for i in siblings if i.get("Type") == "Audio"]
             self.play_music(audio, audio.index(it))
         elif it.get("Type") in VIDEO_TYPES or it.get("MediaType") == "Video":
-            self.player.play([self.emby.video_url(it["Id"])], True, it.get("Name", ""))
+            name = it.get("Name", "")
             self.np.hide()
+            def start():
+                try:
+                    url = self.emby.video_url(it["Id"])     # network: look up the media source
+                    GLib.idle_add(lambda: self.player.play([url], True, name) and False)
+                except Exception as e:
+                    GLib.idle_add(self.error, "Kan inte spela %s: %s" % (name, e))
+            threading.Thread(target=start, daemon=True).start()
 
     # ---------- music ----------
     def play_music(self, tracks, start):
