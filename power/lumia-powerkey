@@ -9,6 +9,8 @@
 #   unreachable while suspended); the next press wakes it and turns the screen on. If something else
 #   wakes it (RTC alarm) while the screen is off, it suspends again after RESUSPEND_S. Idle screen-off
 #   (SIGUSR2) does not suspend. touch /etc/lumia-nosuspend to disable suspending.
+#   While audio plays (an ALSA playback stream RUNNING/DRAINING) the phone stays awake with the screen
+#   off (music); it suspends once playback has been quiet for QUIET_S.
 # Input device: pmic8xxx-pwrkey (DT node pwrkey@1c under the PM8921). Log: /var/log/lumia-powerkey.log
 import os, select, signal, subprocess, sys, time
 import evdev
@@ -18,7 +20,10 @@ HOLD_S = 2.0
 SCREEN_OFF_FLAG = "/run/lumia-screen-off"   # read by lumia-touchd
 REBLANK_S = 10.0
 SUSPEND_DELAY_S = 1.0  # let the panel sleep and X blank first
-RESUSPEND_S = 5.0    # re-activate the blanking while off (video players reset the X screensaver)
+RESUSPEND_S = 5.0
+AUDIO_POLL_S = 10.0
+QUIET_S = 30.0
+last_audio = 0.0   # monotonic time audio was last seen playing    # re-activate the blanking while off (video players reset the X screensaver)
 LEDS = ["/sys/class/leds/lumia:start-key", "/sys/class/leds/lumia:back-search-keys"]
 # lumia-panel.ko: real panel sleep (DCS display off + sleep in) and MDP refresh stop, ~-68 mA.
 # touch /etc/lumia-nopanelsleep to only blank X as before.
@@ -124,6 +129,37 @@ def suspend():
     return True
 
 
+def audio_playing():
+    """True if any ALSA playback substream is running (or draining its last buffer)."""
+    import glob
+    for st in glob.glob("/proc/asound/card*/pcm*p/sub*/status"):
+        try:
+            with open(st) as f:
+                first = f.readline()
+        except OSError:
+            continue
+        if first.startswith("state:") and first.split()[1] in ("RUNNING", "DRAINING"):
+            return True
+    return False
+
+
+def try_suspend():
+    """Screen is off: suspend unless audio plays or played less than QUIET_S ago.
+    Returns the seconds until the next check, or None."""
+    global last_audio
+    if os.path.exists("/etc/lumia-nosuspend"):
+        return None
+    now = time.monotonic()
+    if audio_playing():
+        if now - last_audio > AUDIO_POLL_S * 1.5:
+            log("audio playing: screen off, staying awake")
+        last_audio = now
+        return AUDIO_POLL_S
+    if last_audio and now - last_audio < QUIET_S:
+        return AUDIO_POLL_S
+    return RESUSPEND_S if suspend() else None
+
+
 def main():
     dev = None
     for _ in range(30):
@@ -182,10 +218,11 @@ def main():
                         set_screen(off)
                         next_reblank = now + REBLANK_S if off else None
                         resuspend_at = None
-                        if off and suspend():
-                            # woken: a power key press arrives as an event and turns the screen on;
-                            # anything else (RTC) leaves it off -> suspend again in RESUSPEND_S
-                            resuspend_at = time.monotonic() + RESUSPEND_S
+                        if off:
+                            # after a wake-up a power key press arrives as an event and turns the screen
+                            # on; anything else (RTC, audio) is re-checked via resuspend_at
+                            d = try_suspend()
+                            resuspend_at = time.monotonic() + d if d else None
         if pressed_at is not None and now - pressed_at >= HOLD_S:
             log("power key held -> power off")
             leds(True)  # visible feedback until the power goes
@@ -194,8 +231,9 @@ def main():
             time.sleep(60)
         if resuspend_at is not None and now >= resuspend_at:
             resuspend_at = None
-            if os.path.exists(SCREEN_OFF_FLAG) and pressed_at is None and suspend():
-                resuspend_at = time.monotonic() + RESUSPEND_S
+            if os.path.exists(SCREEN_OFF_FLAG) and pressed_at is None:
+                d = try_suspend()
+                resuspend_at = time.monotonic() + d if d else None
         if next_reblank is not None and now >= next_reblank:
             if os.path.exists(SCREEN_OFF_FLAG):
                 xset("s", "activate")
