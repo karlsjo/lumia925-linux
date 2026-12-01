@@ -58,6 +58,8 @@ mkdir -p /run/dbus
 export GNOME_ACCESSIBILITY=1
 # Firefox: use XInput2 so the smooth (high-resolution) scroll events are used instead of wheel clicks
 export MOZ_USE_XINPUT2=1
+# GTK3: classic scrollbars instead of overlay ones that fade in and out (cheaper to draw)
+export GTK_OVERLAY_SCROLLING=0
 if ! pgrep -x Xorg >/dev/null; then
     # stale xauth locks (left when a session was killed during xauth) make startx hang in
     # "timeout in locking authority file" and the session then fails with an invalid cookie

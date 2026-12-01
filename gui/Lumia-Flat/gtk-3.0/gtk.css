@@ -1,0 +1,15 @@
+/* Lumia-Flat: Adwaita without the parts that are expensive to draw in software (no GPU on the
+ * Lumia 925): no shadows, gradients, transitions or animations. */
+@import url("resource:///org/gtk/libgtk/theme/Adwaita/gtk-contained.css");
+
+* {
+    transition: none;
+    animation: none;
+    box-shadow: none;
+    text-shadow: none;
+    -gtk-icon-shadow: none;
+}
+button, headerbar, .titlebar, toolbar, menubar, notebook > header, notebook tab,
+entry, combobox button, spinbutton button, switch, scale slider, checkbutton check, radiobutton radio {
+    background-image: none;
+}
