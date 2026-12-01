@@ -30,7 +30,10 @@ per CPU, see SLEEP-RE.md). Downstream reference (CAF msm-3.0, `gp-b2g/gp-peak-ke
 1. **DONE 2026-12-01: CPU1 hotplug via power collapse** (cpuidle/0002, 5/5 offline/online cycles; fix: re-enable SGI 0 in cpu_die because ipi_teardown masks it) - `cpu_die` loops in SPC until woken by IPI; returning from
    cpu_die resuscitates the CPU through `secondary_start_kernel`. Test: offline/online CPU1 from
    userspace (a failure only leaves CPU1 offline).
-2. **Suspend-to-RAM skeleton** (`echo mem > /sys/power/state`, CPU1 offline): CPU0 SPC, wake by power
+2. **PARTLY DONE 2026-12-01: suspend skeleton** - s2idle (`echo freeze > /sys/power/state`) works with
+   RTC wake-up, 3/3 x 120 s, **~51 mA** average (vs 133 mA idle), Wi-Fi/SSH come back by themselves
+   (`power/suspend-test.sh`). Still to do: wake by power key, platform `mem` suspend ops for M3/M4.
+   Original idea: **Suspend-to-RAM skeleton** (`echo mem > /sys/power/state`, CPU1 offline): CPU0 SPC, wake by power
    key / RTC (GIC still on). Hook into lumia-powerkey (screen off -> suspend) only after it is solid.
 3. **L2 low power in suspend**: L2 SAW + L2 sequence (retention/GDHS), TZ flag L2 off where needed.
 4. **RPM handshake + sleep set**: last-CPU sequence with RPM, lower sleep-set votes for buses/DDR.
