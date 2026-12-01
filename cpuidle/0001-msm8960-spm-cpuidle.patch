@@ -1,18 +1,20 @@
---- drivers/soc/qcom/spm.c.orig	2026-11-30 20:27:23.377833044 +0100
-+++ drivers/soc/qcom/spm.c	2026-11-30 20:27:23.412147760 +0100
-@@ -253,6 +253,21 @@
+--- a/drivers/soc/qcom/spm.c.orig	2026-11-30 20:27:23.377833044 +0100
++++ b/drivers/soc/qcom/spm.c	2026-12-01 18:47:45.452066831 +0100
+@@ -253,6 +253,23 @@
  	.ramp_delay = 1250,
  };
  
-+/* SPM register data for MSM8960 (Lumia 925): sequences as 8064 (= downstream board-8960.c
-+ * spm_wfi_cmd_sequence + spm_power_collapse_without_rpm), PMIC delay/data from downstream msm_spm_data.
-+ * No set_vdd: the CPU voltage is left to the firmware (no SAW regulator). */
++/* SPM register data for MSM8960 (Lumia 925). Values are the ones the phone's own Windows driver
++ * (QCpep8960.sys, SAW config table for cpu0/cpu1) programs: CFG 0x1F, PMIC_DLY 0x02000204,
++ * PMIC_DATA0 0x006000A4 (Krait voltage restored on wake-up, ~1.20 V), PMIC_DATA1 0x00000024.
++ * Sequences: WFI + the power-collapse-without-RPM sequence, byte-identical to Windows and to
++ * downstream board-8960.c. No set_vdd / VCTL writes: the CPU voltage stays as the firmware set it. */
 +static const struct spm_reg_data spm_reg_8960_cpu = {
 +	.reg_offset = spm_reg_offset_v1_1,
 +	.spm_cfg = 0x1F,
-+	.pmic_dly = 0x02020204,
-+	.pmic_data[0] = 0x0060009C,
-+	.pmic_data[1] = 0x0000001C,
++	.pmic_dly = 0x02000204,
++	.pmic_data[0] = 0x006000A4,
++	.pmic_data[1] = 0x00000024,
 +	.seq = { 0x03, 0x0F, 0x00, 0x24, 0x54, 0x10, 0x09, 0x03, 0x01,
 +		0x10, 0x54, 0x30, 0x0C, 0x24, 0x30, 0x0F },
 +	.start_index[PM_SLEEP_MODE_STBY] = 0,
@@ -22,7 +24,7 @@
  static inline void spm_register_write(struct spm_driver_data *drv,
  					enum spm_reg reg, u32 val)
  {
-@@ -501,6 +516,8 @@
+@@ -501,6 +518,8 @@
  	  .data = &spm_reg_8974_8084_cpu },
  	{ .compatible = "qcom,apq8064-saw2-v1.1-cpu",
  	  .data = &spm_reg_8064_cpu },
@@ -31,8 +33,8 @@
  	{ },
  };
  MODULE_DEVICE_TABLE(of, spm_match_table);
---- drivers/cpuidle/cpuidle-qcom-spm.c.orig	2026-11-30 20:27:23.379796328 +0100
-+++ drivers/cpuidle/cpuidle-qcom-spm.c	2026-11-30 20:27:23.413115852 +0100
+--- a/drivers/cpuidle/cpuidle-qcom-spm.c.orig	2026-11-30 20:27:23.379796328 +0100
++++ b/drivers/cpuidle/cpuidle-qcom-spm.c	2026-11-30 20:27:23.413115852 +0100
 @@ -24,6 +24,9 @@
  
  #include "dt_idle_states.h"

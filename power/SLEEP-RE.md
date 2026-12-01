@@ -63,3 +63,25 @@ address is set elsewhere (HAL/UEFI); Linux sets its own with `qcom_scm_set_warm_
 3. Test from userspace after SSH is up: enable the SPC state on **CPU1 only** via
    `/sys/devices/system/cpu/cpu1/cpuidle/stateN/disable`, watch kmsg-stream + current (bms.py).
    Then CPU0. Then L2 / RPM-assisted modes (later: suspend, PXO shutdown).
+
+## Result: phase 1 (2026-12-01 18:53, kernel 7.3.0-lumia925 + lumia925-spm.dtb)
+
+* spm.c msm8960 entry with the Windows values + `stby_spm_off` (SPM_CTL enable bit cleared outside
+  power collapse, like Windows' SWFI). SAW registers after boot match Windows exactly; STS1 shows the
+  live Krait level (cpu0 0x9a ~1.075 V, cpu1 0x9f ~1.14 V); during collapse STS1 = 0x24 (rail off).
+* SPC is off at boot; enable per CPU: `echo 0 > /sys/devices/system/cpu/cpuN/cpuidle/state1/disable`.
+* Battery current, unplugged, screen off (`power/spc-test.sh`):
+
+| Mode | Current |
+|---|---|
+| no power collapse | 290 mA |
+| SPC on CPU1 | 220 mA (-71 mA) |
+| SPC on CPU0 + CPU1 | 133 mA (-157 mA, -54 %) |
+
+* CPU1 spent 87 % of the time collapsed; both CPUs collapse hundreds of times per minute; stable
+  for the minutes tested. Wi-Fi latency unchanged (1-4 ms to the router). One burst of 3 Wi-Fi
+  re-associations (preceded by `hal_start_scan err=5`) right after enabling CPU0 SPC, then stable -
+  watch this in the soak test.
+* Not yet tested: audio playback under SPC (needs the user's OK: audible), long soak, touch/power
+  key wake while collapsed (needs the user). Next: soak, then enable from start.sh (delayed, with an
+  opt-out flag), then L2 retention / RPM-assisted modes.

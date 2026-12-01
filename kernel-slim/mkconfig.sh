@@ -57,7 +57,8 @@ $C --disable COMEDI --disable SOUNDWIRE --disable FPGA --disable FSI --disable M
 $C --disable CDX_BUS --disable MAILBOX_TEST --disable PCI_ENDPOINT --disable NTB --disable MEMSTICK --disable ACCESSIBILITY
 $C --disable SPI --disable W1 --disable SPMI --disable I3C --disable HSI --disable PPS --disable PTP_1588_CLOCK
 $C --disable PWM --disable IPMI_HANDLER --disable TCG_TPM --disable RC_CORE --disable LIBNVDIMM --disable INTERCONNECT
-$C --disable ARM_QCOM_SPM_CPUIDLE --disable QCOM_SPM   # untested SPC patch lives in the shared tree: keep it out
+# SPM power collapse (cpuidle) with the Windows SAW values, SPC off by default (power/SLEEP-RE.md)
+$C --enable CPU_IDLE --enable QCOM_SPM --enable ARM_QCOM_SPM_CPUIDLE
 
 # --- filesystems: keep ext4, vfat, ntfs3, exfat, fuse, overlay, squashfs, tmpfs, pstore ---
 for f in BTRFS_FS XFS_FS JFS_FS GFS2_FS OCFS2_FS NILFS2_FS F2FS_FS NFS_FS NFSD CIFS SMB_SERVER CEPH_FS \
