@@ -5,7 +5,8 @@
 # second finger. This daemon grabs the real device (Synaptics RMI4, multitouch type B, 10 slots)
 # and feeds X a virtual uinput device instead:
 #   one finger   -> absolute pointer + BTN_TOUCH (= button 1), like before
-#   two fingers  -> scroll wheel (REL_WHEEL / REL_HWHEEL), no button press; the content follows the
+#   two fingers  -> smooth scrolling on a second device (high-resolution wheel, see SCROLL_NAME), no
+#                   button press; the content follows the
 #                   fingers ("natural" scrolling, as on a phone)
 #   Back/Start/Search capacitive keys -> passed through unchanged
 # The button press for one finger is held back for PRESS_DELAY so that a second finger landing
@@ -27,6 +28,10 @@ import evdev
 from evdev import UInput, AbsInfo, ecodes as e
 
 NAME = "Lumia touch (lumia-touchd)"
+SCROLL_NAME = "Lumia scroll (lumia-touchd)"   # smooth wheel device, read by libinput
+LEGACY_WHEEL_FLAG = "/etc/lumia-touch-legacywheel"
+REL_WHEEL_HI_RES = getattr(e, "REL_WHEEL_HI_RES", 0x0b)
+REL_HWHEEL_HI_RES = getattr(e, "REL_HWHEEL_HI_RES", 0x0c)
 PRESS_DELAY = 0.06    # s to wait for a second finger before pressing button 1
 MOVE_SLOP = 12        # px of one-finger movement that presses at once (a drag, not a 2-finger start)
 SCROLL_STEP = 80      # px of two-finger movement per wheel click (48 felt too fast in Firefox)
@@ -98,6 +103,13 @@ def main():
         e.EV_REL: [e.REL_WHEEL, e.REL_HWHEEL],
     }
     ui = UInput(caps, name=NAME, input_props=[e.INPUT_PROP_DIRECT])
+    legacy = os.path.exists(LEGACY_WHEEL_FLAG)
+    # REL_X/REL_Y/BTN_LEFT are never sent; libinput only accepts a pointer-like device
+    sw = None if legacy else UInput({e.EV_KEY: [e.BTN_LEFT],
+                                     e.EV_REL: [e.REL_X, e.REL_Y, e.REL_WHEEL, e.REL_HWHEEL,
+                                                REL_WHEEL_HI_RES, REL_HWHEEL_HI_RES]}, name=SCROLL_NAME)
+    hires = [0.0, 0.0]   # fractional high-resolution units not sent yet (h, v)
+    notch = [0, 0]       # high-resolution units sent since the last classic notch (h, v)
     real.grab()
 
     slots = {}          # slot -> [x, y] for fingers that are down
@@ -112,6 +124,23 @@ def main():
     def emit_pos(x, y):
         ui.write(e.EV_ABS, e.ABS_X, x)
         ui.write(e.EV_ABS, e.ABS_Y, y)
+
+    def smooth_scroll(d):
+        # d = finger movement (x, y) in px; 120 high-resolution units per SCROLL_STEP px
+        for i, (hr, legacy_code, sign) in enumerate(((REL_HWHEEL_HI_RES, e.REL_HWHEEL, -1),
+                                                     (REL_WHEEL_HI_RES, e.REL_WHEEL, 1))):
+            hires[i] += sign * d[i] * 120.0 / SCROLL_STEP
+            v = int(hires[i])
+            if not v:
+                continue
+            hires[i] -= v
+            sw.write(e.EV_REL, hr, v)
+            notch[i] += v
+            while abs(notch[i]) >= 120:
+                step = 1 if notch[i] > 0 else -1
+                sw.write(e.EV_REL, legacy_code, step)
+                notch[i] -= step * 120
+        sw.syn()
 
     def press(on):
         nonlocal pressed
@@ -144,12 +173,17 @@ def main():
                 press(False)             # no click/selection from the first finger
                 mode, last_c = "scroll", (cx, cy)
                 acc[0] = acc[1] = 0.0
+                hires[0] = hires[1] = 0.0
+                notch[0] = notch[1] = 0
                 emit_pos(int(cx), int(cy))   # scroll the widget under the fingers
             else:
                 acc[0] += cx - last_c[0]
                 acc[1] += cy - last_c[1]
                 last_c = (cx, cy)
                 # fingers move up (dy < 0) -> content moves up -> scroll down (wheel -1)
+                if sw is not None:
+                    smooth_scroll(acc)
+                    acc[0] = acc[1] = 0.0
                 while acc[1] >= SCROLL_STEP:
                     ui.write(e.EV_REL, e.REL_WHEEL, 1); acc[1] -= SCROLL_STEP
                 while acc[1] <= -SCROLL_STEP:
@@ -250,6 +284,8 @@ def main():
         except OSError:
             pass
         ui.close()
+        if sw is not None:
+            sw.close()
 
 
 if __name__ == "__main__":
