@@ -1,0 +1,69 @@
+#!/bin/sh
+# Clean power-off / reboot for the Lumia (/usr/local/sbin/lumia-shutdown poweroff|reboot|halt).
+# PID 1 is the lumia822 /init shell script, which ignores the signals busybox poweroff/reboot send,
+# so this does the shutdown itself: stop all processes, unmount / remount read-only, then call the
+# kernel directly. The kernel then drops PS_HOLD (lumia-pshold.ko) and the PM8921 powers off or
+# resets (PON_CNTL_1, set by pmic8xxx-pwrkey.ko). /sbin/poweroff, reboot and halt call this script.
+ACTION=${1:-poweroff}
+case $ACTION in poweroff|reboot|halt) ;; *) echo "usage: $0 poweroff|reboot|halt" >&2; exit 1 ;; esac
+[ "$(id -u)" = 0 ] || { echo "$0: must be root" >&2; exit 1; }
+
+# Run detached (own session, no controlling tty): the caller
+# (ssh shell, power key daemon, XFCE) is about to be killed.
+if [ -z "$LUMIA_SHUTDOWN_DETACHED" ]; then
+    echo "lumia-shutdown: $ACTION"
+    # test mode: touch /etc/lumia-shutdown-dryrun to only log who asked for what
+    if [ -e /etc/lumia-shutdown-dryrun ]; then
+        echo "$(date '+%F %T') DRY RUN $ACTION, caller pid $PPID: $(tr '\0' ' ' < /proc/$PPID/cmdline)" \
+            >> /mnt/data/Linux/shutdown.log
+        exit 0
+    fi
+    LUMIA_SHUTDOWN_DETACHED=1 setsid "$0" "$ACTION" </dev/null >/dev/null 2>&1 &
+    exit 0
+fi
+
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+# log also to the Data partition (C:\Data\Linux\shutdown.log), the only place that survives: RAM
+# (dmesg, pstore) is wiped on every reset
+SLOG=/mnt/data/Linux/shutdown.log
+log() { echo "lumia-shutdown: $*" > /dev/kmsg; echo "$*" > /dev/tty0; echo "$(date '+%F %T') $*" >> $SLOG 2>/dev/null; }
+case $ACTION in poweroff) MSG="Stänger av..." ;; reboot) MSG="Startar om..." ;; *) MSG="Stoppar..." ;; esac
+
+# kernel side: PS_HOLD handler + PMIC power-off/reset selection (no-op if already loaded)
+modprobe lumia-pshold 2>/dev/null
+modprobe pmic8xxx-pwrkey 2>/dev/null
+
+# the console on the framebuffer becomes visible once X is gone
+log "$MSG"
+# kill -1 = every process except init and this script. (busybox killall5 is useless here: it skips
+# processes with session id 0, i.e. everything /init started without setsid.)
+kill -TERM -1
+sleep 3
+kill -KILL -1
+sleep 0.5
+
+swapoff -a 2>/dev/null
+sync
+
+# unmount real filesystems in reverse mount order (EFIESP, MainOS, ...); the root image and the
+# Data partition that holds it can only be remounted read-only
+awk '$3 ~ /^(vfat|ext[234]|ntfs3|ntfs|exfat|fuseblk)$/ && $2 != "/" && $2 != "/mnt/data" {print $2}' /proc/mounts |
+    sort -r | while read -r m; do umount "$m" 2>/dev/null || mount -o remount,ro "$m" 2>/dev/null; done
+sync
+if ERR=$(mount -o remount,ro / 2>&1); then
+    log "/ read-only"
+else
+    log "WARNING: / still read-write: $ERR"
+    # who still has files open on the root image
+    for p in /proc/[0-9]*; do
+        n=$(ls -l $p/fd 2>/dev/null | grep -cvE ' -> (/dev/|/proc/|/sys/|/run/|/tmp/|pipe:|socket:|anon_inode:|/mnt/data)')
+        [ "${n:-0}" -gt 1 ] && log "  pid ${p#/proc/} $(tr '\0' ' ' < $p/cmdline | cut -c1-60): $((n - 1)) fds"
+    done
+fi
+sync
+mount -o remount,ro /mnt/data 2>/dev/null && log "/mnt/data read-only" || log "/mnt/data stays rw (holds the root image)"
+sync
+sleep 0.5
+
+log "$MSG ($ACTION)"
+exec busybox "$ACTION" -f

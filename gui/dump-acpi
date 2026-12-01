@@ -1,0 +1,31 @@
+#!/bin/sh
+# Read-only dump of the UEFI-provided ACPI tables from /dev/mem.
+#   dump-acpi <RSDP address, from dmesg "efi: ... ACPI 2.0=0x..."> [outdir]
+# Only reads memory; writes the tables as <SIG>.dat files to outdir (default /root/acpi).
+set -e
+RSDP=${1:?usage: dump-acpi <rsdp-address> [outdir]}
+OUT=${2:-/root/acpi}
+mkdir -p "$OUT"; cd "$OUT"
+rd()  { dd if=/dev/mem of="$3" bs=1 skip=$(($1)) count=$(($2)) 2>/dev/null; }   # addr len file
+u32() { od -An -tu4 -N4 -j "$2" "$1" | tr -d ' '; }
+rd "$RSDP" 36 RSDP.dat
+echo "RSDP: $(head -c 8 RSDP.dat)  rev $(od -An -tu1 -N1 -j 15 RSDP.dat | tr -d ' ')"
+ROOT=$(u32 RSDP.dat 24); W=8
+if [ -z "$ROOT" ] || [ "$ROOT" = 0 ]; then ROOT=$(u32 RSDP.dat 16); W=4; fi
+rd "$ROOT" 36 hdr.bin; LEN=$(u32 hdr.bin 4); SIG=$(head -c 4 hdr.bin)
+rd "$ROOT" "$LEN" "$SIG.dat"; echo "$SIG @ $(printf 0x%x "$ROOT") len $LEN"
+n=$(( (LEN - 36) / W )); i=0
+while [ $i -lt $n ]; do
+    A=$(u32 "$SIG.dat" $((36 + i * W)))
+    rd "$A" 36 hdr.bin; S=$(head -c 4 hdr.bin); L=$(u32 hdr.bin 4)
+    f=$S.dat; [ -e "$f" ] && f=$S$i.dat
+    rd "$A" "$L" "$f"; echo "$S @ $(printf 0x%x "$A") len $L -> $f"
+    if [ "$S" = FACP ]; then
+        D=$(u32 "$f" 40)
+        if [ "$L" -ge 148 ]; then X=$(u32 "$f" 140); [ -n "$X" ] && [ "$X" != 0 ] && D=$X; fi
+        rd "$D" 36 hdr.bin; DL=$(u32 hdr.bin 4); rd "$D" "$DL" DSDT.dat
+        echo "DSDT @ $(printf 0x%x "$D") len $DL -> DSDT.dat"
+    fi
+    i=$((i + 1))
+done
+rm -f hdr.bin

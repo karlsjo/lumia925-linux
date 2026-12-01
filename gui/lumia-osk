@@ -1,0 +1,41 @@
+#!/bin/sh
+# Lumia 925: on-screen keyboard (Onboard) for the XFCE session. Started by XFCE autostart
+# (~/.config/autostart/lumia-osk.desktop); run by hand as "lumia-osk" inside the session.
+# Docked at the bottom over the full width, and the work area shrinks so windows stay above it.
+# Hide it with its own hide key; the small floating icon brings it back.
+
+# Swedish keymap for the core keyboard (Onboard types through XTEST using the current keymap,
+# so this is what gives å, ä, ö). The phone has no physical keyboard to take it from.
+setxkbmap se
+
+# Settings live in dconf; set them on every start so they survive a reset of ~/.config/dconf.
+g() { gsettings set "$@"; }
+# Compact, not Phone: Phone hard-codes US keysyms (no å/ä/ö), Compact uses keycodes and so
+# follows the Swedish keymap, and adds digits, arrows and Ctrl/Alt/AltGr.
+g org.onboard layout '/usr/share/onboard/layouts/Compact.onboard'
+g org.onboard theme '/usr/share/onboard/themes/Droid.theme'
+g org.onboard start-minimized false
+g org.onboard show-status-icon false
+g org.onboard.window docking-enabled true
+g org.onboard.window docking-edge 'bottom'
+g org.onboard.window docking-shrink-workarea true
+g org.onboard.window force-to-top true
+g org.onboard.window.portrait dock-expand true
+g org.onboard.window.portrait dock-height 420
+g org.onboard.icon-palette in-use true
+# floating "show keyboard" button: bottom right corner, out of the way of desktop icons and the panel
+g org.onboard.icon-palette.portrait x 692
+g org.onboard.icon-palette.portrait y 1204
+# Auto-show: pop up when a text field gets focus, hide otherwise (the docked work area shrinks only
+# while it is shown). Needs the AT-SPI bus (xfce4-session starts at-spi-bus-launcher), GTK accessibility
+# on, and GNOME_ACCESSIBILITY=1 for Firefox (exported by lumia-gui).
+g org.gnome.desktop.interface toolkit-accessibility true
+g org.onboard.auto-show enabled true
+# The touchscreen also reports the capacitive keys, so X lists it as a keyboard; without this Onboard
+# would think a hardware keyboard is attached and never auto-show.
+g org.onboard.auto-show keyboard-device-detection-enabled false
+g org.onboard.auto-show tablet-mode-detection-enabled false
+g org.onboard.auto-show hide-on-key-press false
+
+pkill -x onboard 2>/dev/null
+exec onboard

@@ -1,0 +1,129 @@
+/* Lumia 925 audio, step 1: SLIMbus controller + WCD9310 "Tabla" codec enumeration.
+ * From the phone's ACPI (DSDT + PEP0):
+ *   \_SB.SLM1 QCOM2118 SLIMbus 0x28080000, GIC SPI 33; PEP: lcc_lpass_sb_ref_clk 24.576 MHz,
+ *            TLMM GPIO 60/61 (slimbus1)
+ *   \_SB.TICO QCOM2061 WCD9310 on SLIMbus, IRQ TLMM GPIO 62
+ *   \_SB.ACHW QCOM2060 PM01 GPIO 0xD2/0xE1/0xD4 = PM8921 GPIO 19/34/21 (34 = codec reset, as on
+ *            the MSM8960 reference board); PEP: lcc_cdc_i2s_spkr_osr_clk 12.288 MHz (codec MCLK)
+ *            on TLMM GPIO 59, S1 1.225 V, S4 1.8 V, L25 1.225 V
+ * Drivers: slimbus.ko, qcom-ctrl.ko (non-NGD controller, removed from mainline after 6.6, revived
+ * with a slew-register fix), lcc-msm8960.ko. No codec driver yet: success = the codec reports
+ * present and gets a logical address. */
+
+/ {
+	soc {
+		lcc: clock-controller@28000000 {
+			compatible = "qcom,lcc-msm8960";
+			reg = <0x28000000 0x1000>;
+			#clock-cells = <1>;
+			#reset-cells = <1>;
+			clocks = <0x12>,		/* pxo_board */
+				 <0x17 280>,		/* gcc PLL4_VOTE */
+				 <0>, <0>, <0>, <0>, <0>, <0>;
+			clock-names = "pxo", "pll4_vote", "mi2s_codec_clk",
+				      "codec_i2s_mic_codec_clk", "spare_i2s_mic_codec_clk",
+				      "codec_i2s_spkr_codec_clk", "spare_i2s_spkr_codec_clk",
+				      "pcm_codec_clk";
+		};
+
+		slim@28080000 {
+			compatible = "qcom,apq8064-slim", "qcom,slim";
+			reg = <0x28080000 0x2000>, <0x80207c 4>;
+			reg-names = "ctrl", "slew";
+			interrupts = <0 33 4>;
+			clocks = <&lcc 9>, <&lcc 10>;	/* SLIMBUS_SRC, AUDIO_SLIMBUS_CLK */
+			clock-names = "iface", "core";
+			pinctrl-names = "default";
+			pinctrl-0 = <&slimbus_default>, <&cdc_mclk_default>;
+			#address-cells = <2>;
+			#size-cells = <0>;
+
+			tabla: audio-codec@1,0 {
+				compatible = "slim217,60";
+				reg = <1 0>;
+			};
+		};
+	};
+};
+
+&{/soc/pinctrl@800000} {
+	slimbus_default: slimbus-default-state {
+		pins = "gpio60", "gpio61";
+		function = "slimbus1";
+		drive-strength = <8>;
+		bias-disable;
+	};
+	cdc_mclk_default: cdc-mclk-default-state {
+		pins = "gpio59";
+		function = "codec_spkr_i2s";
+		drive-strength = <8>;
+		bias-disable;
+	};
+};
+
+&{/soc/rpm@108000/regulators} {
+	/* codec digital supplies, at the voltages Windows votes for \_SB.ACHW */
+	cdc_s1: s1 {
+		regulator-min-microvolt = <1225000>;
+		regulator-max-microvolt = <1225000>;
+		qcom,switch-mode-frequency = <3200000>;
+		regulator-always-on;
+		bias-pull-down;
+	};
+	cdc_l25: l25 {
+		regulator-min-microvolt = <1225000>;
+		regulator-max-microvolt = <1225000>;
+		regulator-always-on;
+		bias-pull-down;
+	};
+	/* LPASS Q6 (audio DSP) supplies, as Windows votes for \_SB.ADSP before booting it:
+	 * S7 1.15 V (387 mA) feeding L26 1.05 V = Q6 core_vdd (downstream: "core_vdd" of pil_qdsp6v4.0) */
+	adsp_s7: s7 {
+		regulator-min-microvolt = <1150000>;
+		regulator-max-microvolt = <1150000>;
+		qcom,switch-mode-frequency = <3200000>;
+		regulator-always-on;
+		bias-pull-down;
+	};
+	adsp_l26: l26 {
+		regulator-min-microvolt = <1050000>;
+		regulator-max-microvolt = <1050000>;
+		regulator-always-on;
+		bias-pull-down;
+	};
+};
+
+/* SMD edge to the LPASS Q6, from ACPI \_SB.SMD0: interrupt SPI 90 (0x7A), IPC = APCS 0x02011008
+ * bit 15 (same table gives Riva SPI 198 / bit 25, matching the working Wi-Fi edge). */
+/ {
+	smd {
+		compatible = "qcom,smd";
+
+		lpass-edge {
+			interrupts = <0 90 1>;
+			qcom,ipc = <0x7 8 15>;
+			qcom,smd-edge = <1>;
+			label = "lpass";
+		};
+	};
+};
+
+&{/soc/ssbi@500000/pmic} {
+	pm8921_gpio: gpio@150 {
+		compatible = "qcom,pm8921-gpio", "qcom,ssbi-gpio";
+		reg = <0x150>;
+		interrupt-controller;
+		#interrupt-cells = <2>;
+		gpio-controller;
+		gpio-ranges = <&pm8921_gpio 0 0 44>;
+		#gpio-cells = <2>;
+
+		/* PM8921 GPIO 34 (offset 33): WCD9310 reset, active low -> keep released */
+		cdc-reset-hog {
+			gpio-hog;
+			gpios = <33 0>;
+			output-high;
+			line-name = "cdc-reset-n";
+		};
+	};
+};

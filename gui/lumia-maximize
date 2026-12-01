@@ -1,0 +1,32 @@
+#!/usr/bin/python3
+# Lumia 925: maximize every new normal application window, like on a phone. xfwm4 has no such option
+# and devilspie2 is not packaged for Alpine, so this listens for new windows through libwnck (already
+# installed for the XFCE tasklist). Started by XFCE autostart (~/.config/autostart/lumia-maximize.desktop).
+# Only NORMAL windows: dialogs, Onboard, the panel and the desktop are left alone.
+import gi
+gi.require_version("Wnck", "3.0")
+gi.require_version("Gtk", "3.0")
+from gi.repository import Gtk, Wnck
+
+# windows that should keep their own size
+SKIP = {"onboard", "xfce4-panel", "xfdesktop", "xfce4-notifyd", "wrapper-2.0"}
+
+
+def on_opened(screen, win):
+    if win.get_window_type() != Wnck.WindowType.NORMAL:
+        return
+    app = win.get_class_instance_name() or ""
+    if app.lower() in SKIP:
+        return
+    # transient windows (e.g. "Save as" dialogs some apps mark as NORMAL) keep their size
+    if win.get_transient() is not None:
+        return
+    win.maximize()
+
+
+screen = Wnck.Screen.get_default()
+screen.force_update()
+for w in screen.get_windows():  # windows that were already open when we started
+    on_opened(screen, w)
+screen.connect("window-opened", on_opened)
+Gtk.main()

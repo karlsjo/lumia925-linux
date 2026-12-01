@@ -1,0 +1,112 @@
+#!/usr/bin/env python3
+# Volume keys for the Lumia 925 (/usr/local/bin/lumia-volkeys, started from /etc/local.d/start.sh).
+# Input: gpio-keys (DT node /gpio-keys: PM8921 GPIO 8 = KEY_VOLUMEUP, GPIO 6 = KEY_VOLUMEDOWN, autorepeat).
+# Each press/repeat moves ALSA "Speaker Digital" (card Lumia925, raw 0..124 = -84..+40 dB, 1 dB steps)
+# by STEP_DB between MIN_DB and MAX_DB; one step below MIN_DB mutes (raw 0). The level is saved in
+# STATE and restored whenever the sound card (re)appears. Log: /var/log/lumia-volkeys.log
+import os, subprocess, time
+import evdev
+from evdev import ecodes
+
+CARD = "Lumia925"
+CTL = "Speaker Digital"
+STEP_DB, MIN_DB, MAX_DB = 3, -60, 0
+STATE = "/var/lib/lumia-volume"
+RAW0 = 84                      # raw value for 0 dB
+
+
+def log(msg):
+    print(time.strftime("%Y-%m-%d %H:%M:%S"), msg, flush=True)
+
+
+def card_present():
+    try:
+        with open("/proc/asound/cards") as f:
+            return CARD in f.read()
+    except OSError:
+        return False
+
+
+def get_raw():
+    out = subprocess.run(["amixer", "-c", CARD, "sget", CTL], capture_output=True, text=True).stdout
+    for line in out.splitlines():
+        if line.strip().startswith("Mono:"):
+            return int(line.split()[1])
+    return None
+
+
+def set_raw(raw):
+    subprocess.run(["amixer", "-q", "-c", CARD, "sset", CTL, str(raw)])
+    try:
+        os.makedirs(os.path.dirname(STATE), exist_ok=True)
+        with open(STATE, "w") as f:
+            f.write(f"{raw}\n")
+    except OSError:
+        pass
+
+
+def step(raw, up):
+    db = raw - RAW0
+    if raw == 0:                       # muted
+        return RAW0 + MIN_DB if up else 0
+    if up:
+        return RAW0 + min(MAX_DB, db + STEP_DB)
+    return 0 if db - STEP_DB < MIN_DB else RAW0 + db - STEP_DB
+
+
+def restore():
+    try:
+        raw = int(open(STATE).read())
+    except (OSError, ValueError):
+        return
+    if raw != 0:
+        raw = max(RAW0 + MIN_DB, min(RAW0 + MAX_DB, raw))
+    subprocess.run(["amixer", "-q", "-c", CARD, "sset", CTL, str(raw)])
+    log(f"restored {CTL} raw {raw}")
+
+
+def find_device():
+    for path in evdev.list_devices():
+        d = evdev.InputDevice(path)
+        if ecodes.KEY_VOLUMEUP in d.capabilities().get(ecodes.EV_KEY, []):
+            return d
+        d.close()
+    return None
+
+
+def main():
+    dev = None
+    while dev is None:
+        dev = find_device()
+        if dev is None:
+            time.sleep(5)
+    log(f"using {dev.path} ({dev.name})")
+    had_card = False
+    while True:
+        r = dev.read_one() if had_card else None
+        present = card_present()
+        if present and not had_card:
+            restore()
+        had_card = present
+        if not present:
+            time.sleep(2)
+            continue
+        if r is None:
+            # block until an event (or check the card again after 5 s)
+            import select
+            select.select([dev.fd], [], [], 5)
+            continue
+        if r.type != ecodes.EV_KEY or r.value == 0 or r.code not in (ecodes.KEY_VOLUMEUP, ecodes.KEY_VOLUMEDOWN):
+            continue
+        raw = get_raw()
+        if raw is None:
+            continue
+        new = step(raw, r.code == ecodes.KEY_VOLUMEUP)
+        if new != raw:
+            set_raw(new)
+        if r.value == 1:
+            log(f"{'up' if r.code == ecodes.KEY_VOLUMEUP else 'down'}: raw {raw} -> {new} ({'mute' if new == 0 else str(new - RAW0) + ' dB'})")
+
+
+if __name__ == "__main__":
+    main()

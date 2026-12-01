@@ -1,0 +1,23 @@
+/* Lumia 925: capacitive key backlights on PM8921 LED sinks (leds-pm8058, CONFIG_LEDS_PM8058=m).
+ * Found by trial: LED_0 (0x131) lights Start, LED_1 (0x132) lights Back + Search together.
+ * The keypad driver (0x48), LED_2 (0x133) and MPP current sinks 1/3/6/7/9-12 light nothing.
+ * UEFI leaves LED_0 on an LPG/PWM source (ctrl 0x11) that nothing runs, so it stayed dark until
+ * switched to manual mode: "lumia,manual-mode" (patch 0001-leds-pm8058-optional-manual-mode).
+ * Matches ACPI \_SB.HWN0.HWNL: LED_0/LED_1 (pm8xxx ids 2/3) on PWM channels 5/6, 40 mA max.
+ * lumia-touchd turns them on at any touch and fades them out after a few seconds. */
+&{/soc/ssbi@500000/pmic} {
+	led@131 {
+		compatible = "qcom,pm8058-led";
+		reg = <0x131>;
+		label = "lumia:start-key";
+		default-state = "off";
+		lumia,manual-mode;
+	};
+	led@132 {
+		compatible = "qcom,pm8058-led";
+		reg = <0x132>;
+		label = "lumia:back-search-keys";
+		default-state = "off";
+		lumia,manual-mode;
+	};
+};

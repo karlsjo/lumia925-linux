@@ -1,0 +1,1 @@
+console=tty0 earlycon=efifb cma=0 clk_ignore_unused pd_ignore_unused regulator_ignore_unused maxcpus=1 efi=noruntime,novamap quiet loglevel=3 panic=3 rdinit=/init

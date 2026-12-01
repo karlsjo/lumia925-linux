@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=Lumia maximize windows
+Comment=Maximize new application windows (phone style)
+Exec=/usr/local/bin/lumia-maximize
+OnlyShowIn=XFCE;
+X-XFCE-Autostart-Override=true

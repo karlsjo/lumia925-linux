@@ -1,0 +1,121 @@
+#!/usr/bin/env python3
+# Automatic screen off for the Lumia (/usr/local/bin/lumia-autoscreen, run in a restart loop from
+# /etc/local.d/start.sh). The X screensaver timer measures idle time: it is set to IDLE_S with blanking;
+# video players (mpv) suspend/reset it while playing. When the saver turns on, lumia-powerkey gets SIGUSR2 and
+# does its normal "screen off" (flag file, touch + keys locked by lumia-touchd, key lights off); the power key
+# wakes it as before. Exits when X goes away (Xlib cannot survive that), the loop restarts it.
+# Config: /etc/lumia-autoscreen = idle seconds (0 = never). Log: /var/log/lumia-autoscreen.log
+import ctypes, os, signal, sys, time
+
+IDLE_S = 60
+POLL_S = 2.0
+FLAG = "/run/lumia-screen-off"
+
+
+class XSSInfo(ctypes.Structure):
+    _fields_ = [("window", ctypes.c_ulong), ("state", ctypes.c_int), ("kind", ctypes.c_int),
+                ("til_or_since", ctypes.c_ulong), ("idle", ctypes.c_ulong), ("eventMask", ctypes.c_ulong)]
+
+
+def log(msg):
+    print(time.strftime("%Y-%m-%d %H:%M:%S"), msg, flush=True)
+
+
+def pid_of(word):
+    for p in os.listdir("/proc"):
+        if p.isdigit():
+            try:
+                with open(f"/proc/{p}/cmdline", "rb") as f:
+                    if any(word.encode() in a for a in f.read().split(b"\0")[:2]):
+                        return int(p)
+            except OSError:
+                pass
+    return None
+
+
+def x_auth():
+    pid = pid_of("Xorg")
+    if not pid:
+        return None
+    args = open(f"/proc/{pid}/cmdline", "rb").read().split(b"\0")
+    return args[args.index(b"-auth") + 1].decode() if b"-auth" in args else None
+
+
+VIDEO_PLAYERS = ("mpv", "ffplay", "vlc", "celluloid", "totem", "clapper")
+
+
+def video_playing():
+    for p in os.listdir("/proc"):
+        if p.isdigit():
+            try:
+                with open(f"/proc/{p}/comm") as f:
+                    if f.read().strip() in VIDEO_PLAYERS:
+                        return True
+            except OSError:
+                pass
+    return False
+
+
+def idle_s():
+    try:
+        return int(open("/etc/lumia-autoscreen").read().split()[0])
+    except (OSError, ValueError, IndexError):
+        return IDLE_S
+
+
+def main():
+    auth = None
+    while not auth:
+        auth = x_auth()
+        if not auth:
+            time.sleep(5)
+    os.environ.update(DISPLAY=":0", XAUTHORITY=auth)
+    x11 = ctypes.CDLL("libX11.so.6")
+    xss = ctypes.CDLL("libXss.so.1")
+    x11.XOpenDisplay.restype = ctypes.c_void_p
+    x11.XDefaultRootWindow.argtypes = [ctypes.c_void_p]
+    x11.XDefaultRootWindow.restype = ctypes.c_ulong
+    x11.XSetScreenSaver.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int]
+    x11.XFlush.argtypes = [ctypes.c_void_p]
+    xss.XScreenSaverAllocInfo.restype = ctypes.POINTER(XSSInfo)
+    xss.XScreenSaverQueryInfo.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.POINTER(XSSInfo)]
+    dpy = None
+    for _ in range(30):
+        dpy = x11.XOpenDisplay(None)
+        if dpy:
+            break
+        time.sleep(2)
+    if not dpy:
+        log("cannot open X display")
+        sys.exit(1)
+    root = x11.XDefaultRootWindow(dpy)
+    info = xss.XScreenSaverAllocInfo()
+    timeout = None
+    set_at = 0.0
+    log("started")
+    while True:
+        t = idle_s()
+        if t != timeout or time.monotonic() - set_at > 30:   # lumia-gui runs `xset s off` at X start
+            set_at = time.monotonic()
+            # timeout, interval, prefer_blanking=1 (black: AMOLED pixels off), allow_exposures=default
+            x11.XSetScreenSaver(dpy, max(t, 0), 600, 1, 2)
+            x11.XFlush(dpy)
+            if t != timeout:
+                log(f"idle timeout {t} s" if t > 0 else "idle timeout off")
+            timeout = t
+        xss.XScreenSaverQueryInfo(dpy, root, info)
+        # X's own saver timer stops firing after the clock jumps (1970 -> NTP time at boot), so also use the
+        # idle time (ms since the last input) directly; video players keep the screen on.
+        idle = info.contents.idle / 1000.0
+        saver_on = info.contents.state == 1
+        if t > 0 and (saver_on or (idle >= t + 2 and not video_playing())) and not os.path.exists(FLAG):
+            pk = pid_of("lumia-powerkey")
+            if pk:
+                log(f"idle {idle:.0f} s (saver {'on' if saver_on else 'off'}): screen off")
+                os.kill(pk, signal.SIGUSR2)
+                time.sleep(3)          # let powerkey set the flag
+        time.sleep(POLL_S)
+
+
+if __name__ == "__main__":
+    main()

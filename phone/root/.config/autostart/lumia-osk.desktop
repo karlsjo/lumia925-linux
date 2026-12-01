@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Skärmtangentbord
+Comment=Onboard docked at the bottom (Lumia 925)
+Exec=/usr/local/bin/lumia-osk
+Icon=onboard
+OnlyShowIn=XFCE;
+X-XFCE-Autostart-Override=true

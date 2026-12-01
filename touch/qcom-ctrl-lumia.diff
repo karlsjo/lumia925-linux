@@ -1,0 +1,304 @@
+--- /root/slim/qcom-ctrl.c.v6.6	2026-11-29 20:52:11.535661782 +0100
++++ /root/slim/qcom-ctrl.c	2026-11-29 22:23:32.494998470 +0100
+@@ -115,8 +115,39 @@
+ 	struct work_struct	wd;
+ 	struct clk		*rclk;
+ 	struct clk		*hclk;
++	/* Lumia: Qualcomm satellites (LPASS Q6 AFE) on this bus, by logical address */
++	u8			sat_la[2];
++	int			nsats;
+ };
+ 
++/*
++ * Qualcomm satellite protocol (from the MSM8960 downstream slim-msm-ctrl.c): the LPASS Q6 reports
++ * present as manufacturer 0x217, device index 3 or 4. The manager answers with a MASTER_CAPABILITY
++ * user message; afterwards the satellite asks the manager (in user messages) to look up addresses,
++ * connect ports and define/activate channels, and each request is answered with GENERIC_ACK.
++ */
++#define QC_MFGID			0x217
++#define QC_DEVID_SAT1			0x3
++#define QC_DEVID_SAT2			0x4
++#define SLIM_USR_MC_GENERIC_ACK		0x25
++#define SLIM_USR_MC_MASTER_CAPABILITY	0x0
++#define SLIM_USR_MC_REPORT_SATELLITE	0x1
++#define SLIM_USR_MC_ADDR_QUERY		0xD
++#define SLIM_USR_MC_ADDR_REPLY		0xE
++#define SLIM_USR_MC_DEFINE_CHAN		0x20
++#define SLIM_USR_MC_DEF_ACT_CHAN	0x21
++#define SLIM_USR_MC_CHAN_CTRL		0x23
++#define SLIM_USR_MC_RECONFIG_NOW	0x24
++#define SLIM_USR_MC_REQ_BW		0x28
++#define SLIM_USR_MC_CONNECT_SRC		0x2C
++#define SLIM_USR_MC_CONNECT_SINK	0x2D
++#define SLIM_USR_MC_DISCONNECT_PORT	0x2E
++#define SAT_MAGIC_LSB			0xD9
++#define SAT_MAGIC_MSB			0xC5
++#define SAT_MSG_VER			0x1
++#define SAT_MSG_PROT			0x1
++#define MSM_SAT_SUCCSS			0x20
++
+ static void qcom_slim_queue_tx(struct qcom_slim_ctrl *ctrl, void *buf,
+ 			       u8 len, u32 tx_reg)
+ {
+@@ -220,7 +251,8 @@
+ 	 * this message cannot be handled by ISR, so
+ 	 * let work-queue handle it
+ 	 */
+-	if (mt == SLIM_MSG_MT_CORE && mc == SLIM_MSG_MC_REPORT_PRESENT) {
++	if ((mt == SLIM_MSG_MT_CORE && mc == SLIM_MSG_MC_REPORT_PRESENT) ||
++	    mt == SLIM_MSG_MT_SRC_REFERRED_USER || mt == SLIM_MSG_MT_DEST_REFERRED_USER) {
+ 		rx_buf = (u32 *)slim_alloc_rxbuf(ctrl);
+ 		if (!rx_buf) {
+ 			dev_err(ctrl->dev, "dropping RX:0x%x due to RX full\n",
+@@ -236,6 +268,11 @@
+ 	__ioread32_copy(rx_buf + 1, ctrl->base + MGR_RX_MSG + 4,
+ 			DIV_ROUND_UP(len, 4));
+ 
++	if (mt == SLIM_MSG_MT_SRC_REFERRED_USER || mt == SLIM_MSG_MT_DEST_REFERRED_USER) {
++		q_rx = true;
++		goto rx_ret_irq;
++	}
++
+ 	switch (mc) {
+ 
+ 	case SLIM_MSG_MC_REPORT_PRESENT:
+@@ -246,6 +283,15 @@
+ 		slim_msg_response(&ctrl->ctrl, (u8 *)(rx_buf + 1),
+ 				  (u8)(*rx_buf >> 24), (len - 4));
+ 		break;
++	case SLIM_MSG_MC_REPORT_INFORMATION: {
++		/* [0] rl|mt [1] mc [2] source la [3..4] element code, [5..] information bits */
++		u8 *b = (u8 *)rx_buf;
++		u16 ele = ((u16)b[4] << 4) | ((b[3] & 0xf0) >> 4);
++
++		dev_err(ctrl->dev, "REPORT_INFORMATION from la 0x%x element 0x%x: %*ph\n",
++			b[2], ele, max_t(int, (int)len - 4, 0), b + 5);
++		break;
++	}
+ 	default:
+ 		dev_err(ctrl->dev, "unsupported MC,%x MT:%x\n",
+ 			mc, mt);
+@@ -436,6 +482,130 @@
+ 	return 0;
+ }
+ 
++static int qcom_sat_xfer(struct qcom_slim_ctrl *ctrl, u8 mt, u8 mc, u8 la, u8 *data, u8 len)
++{
++	struct slim_val_inf msg = { .wbuf = data, .num_bytes = len };
++	struct slim_msg_txn txn = {
++		.rl = len + 4, .mt = mt, .mc = mc, .dt = SLIM_MSG_DEST_LOGICALADDR,
++		.la = la, .msg = &msg,
++	};
++	int ret = slim_do_transfer(&ctrl->ctrl, &txn);
++
++	if (ret)
++		dev_err(ctrl->dev, "sat: tx mt %x mc 0x%x to la 0x%x failed: %d\n", mt, mc, la, ret);
++	return ret;
++}
++
++static void qcom_sat_capability(struct qcom_slim_ctrl *ctrl, u8 la)
++{
++	u8 cap[4] = { SAT_MAGIC_LSB, SAT_MAGIC_MSB, SAT_MSG_VER, SAT_MSG_PROT };
++
++	dev_info(ctrl->dev, "sat: satellite at la 0x%x, sending MASTER_CAPABILITY\n", la);
++	qcom_sat_xfer(ctrl, SLIM_MSG_MT_SRC_REFERRED_USER, SLIM_USR_MC_MASTER_CAPABILITY, la, cap, 4);
++}
++
++static void qcom_sat_ack(struct qcom_slim_ctrl *ctrl, u8 la, u8 tid, int err)
++{
++	u8 ack[2] = { tid, err ? 0 : MSM_SAT_SUCCSS };
++
++	qcom_sat_xfer(ctrl, SLIM_MSG_MT_SRC_REFERRED_USER, SLIM_USR_MC_GENERIC_ACK, la, ack, 2);
++}
++
++/* buf: raw message as received: [0] rl|mt, [1] mc, [2] source la, [3..] payload */
++static void qcom_sat_rx(struct qcom_slim_ctrl *ctrl, u8 *buf)
++{
++	u8 len = buf[0] & 0x1f, mt = SLIM_HEADER_GET_MT(buf[0]), mc = buf[1], la = buf[2];
++	u8 w[8], tid = 0;
++	bool ack = false;
++	int ret = 0;
++
++	dev_info(ctrl->dev, "sat: rx mt %x mc 0x%02x from la 0x%x: %*ph\n", mt, mc, la,
++		 min_t(int, len + 1, SLIM_MSGQ_BUF_LEN), buf);
++
++	switch (mc) {
++	case SLIM_USR_MC_REPORT_SATELLITE:
++		/* the satellite acknowledges our capability message */
++		break;
++	case SLIM_USR_MC_ADDR_QUERY: {
++		/* payload: tid, e_addr as {instance, dev_index, prod lo, prod hi, manf lo, manf hi} */
++		struct slim_eaddr ea = {
++			.instance = buf[4], .dev_index = buf[5],
++			.prod_code = buf[6] | buf[7] << 8, .manf_id = buf[8] | buf[9] << 8,
++		};
++		struct slim_device *sd = slim_get_device(&ctrl->ctrl, &ea);
++
++		w[0] = buf[3];
++		memcpy(&w[1], &buf[4], 6);
++		w[7] = 0;
++		if (!sd || slim_get_logical_addr(sd)) {
++			memset(&w[1], 0, 6);
++			dev_info(ctrl->dev, "sat: ADDR_QUERY %x:%x:%x:%x unknown\n",
++				 ea.manf_id, ea.prod_code, ea.dev_index, ea.instance);
++		} else {
++			w[7] = sd->laddr;
++			dev_info(ctrl->dev, "sat: ADDR_QUERY %x:%x:%x:%x -> la 0x%x\n",
++				 ea.manf_id, ea.prod_code, ea.dev_index, ea.instance, sd->laddr);
++		}
++		qcom_sat_xfer(ctrl, SLIM_MSG_MT_SRC_REFERRED_USER, SLIM_USR_MC_ADDR_REPLY, la, w, 8);
++		break;
++	}
++	case SLIM_USR_MC_CONNECT_SRC:
++	case SLIM_USR_MC_CONNECT_SINK:
++		/* payload: target la, port, channel, tid -> core CONNECT_SOURCE/SINK to the target */
++		w[0] = buf[4] & 0x1f;
++		w[1] = buf[5];
++		tid = buf[6];
++		ret = qcom_sat_xfer(ctrl, SLIM_MSG_MT_CORE,
++				    mc == SLIM_USR_MC_CONNECT_SRC ? SLIM_MSG_MC_CONNECT_SOURCE :
++								    SLIM_MSG_MC_CONNECT_SINK,
++				    buf[3], w, 2);
++		dev_info(ctrl->dev, "sat: CONNECT_%s la 0x%x port %d ch %d: %d\n",
++			 mc == SLIM_USR_MC_CONNECT_SRC ? "SRC" : "SINK", buf[3], w[0], w[1], ret);
++		ack = true;
++		break;
++	case SLIM_USR_MC_DISCONNECT_PORT:
++		w[0] = buf[4] & 0x1f;
++		tid = buf[5];
++		ret = qcom_sat_xfer(ctrl, SLIM_MSG_MT_CORE, SLIM_MSG_MC_DISCONNECT_PORT, buf[3], w, 1);
++		ack = true;
++		break;
++	case SLIM_USR_MC_REQ_BW:
++		tid = buf[5];
++		ack = true;
++		break;
++	case SLIM_USR_MC_DEFINE_CHAN:
++	case SLIM_USR_MC_DEF_ACT_CHAN:
++		tid = buf[7];
++		ack = true;		/* TODO: schedule the channel on the bus */
++		break;
++	case SLIM_USR_MC_CHAN_CTRL:
++		tid = buf[4];
++		ack = true;		/* TODO */
++		break;
++	case SLIM_USR_MC_RECONFIG_NOW: {
++		struct slim_msg_txn txn = {
++			.rl = 3, .mt = SLIM_MSG_MT_CORE, .mc = SLIM_MSG_MC_BEGIN_RECONFIGURATION,
++			.dt = SLIM_MSG_DEST_BROADCAST, .la = 0,
++		};
++
++		tid = buf[3];
++		ret = slim_do_transfer(&ctrl->ctrl, &txn);
++		if (!ret) {
++			txn.rl = 3;
++			txn.mc = SLIM_MSG_MC_RECONFIGURE_NOW;
++			ret = slim_do_transfer(&ctrl->ctrl, &txn);
++		}
++		dev_info(ctrl->dev, "sat: RECONFIG_NOW (tid %d): %d\n", tid, ret);
++		ack = true;
++		break;
++	}
++	default:
++		break;
++	}
++	if (ack)
++		qcom_sat_ack(ctrl, la, tid, ret);
++}
++
+ static void qcom_slim_rxwq(struct work_struct *work)
+ {
+ 	u8 buf[SLIM_MSGQ_BUF_LEN];
+@@ -457,11 +627,31 @@
+ 			ea.dev_index = buf[6];
+ 			ea.instance = buf[7];
+ 
++			laddr = 0xff;
+ 			ret = slim_device_report_present(&ctrl->ctrl, &ea,
+ 							 &laddr);
++			dev_info(ctrl->dev, "report present %x:%x:%x:%x ret %d\n", ea.manf_id,
++				 ea.prod_code, ea.dev_index, ea.instance, ret);
+ 			if (ret < 0)
+ 				dev_err(ctrl->dev, "assign laddr failed:%d\n",
+ 					ret);
++			else if (ea.manf_id == QC_MFGID && (ea.dev_index == QC_DEVID_SAT1 ||
++							    ea.dev_index == QC_DEVID_SAT2)) {
++				/* core bug: *laddr is not set for a newly assigned address */
++				struct slim_device *sd = slim_get_device(&ctrl->ctrl, &ea);
++
++				if (IS_ERR_OR_NULL(sd) || !sd->is_laddr_valid) {
++					dev_err(ctrl->dev, "sat: no logical address\n");
++					continue;
++				}
++				laddr = sd->laddr;
++				if (ctrl->nsats < ARRAY_SIZE(ctrl->sat_la))
++					ctrl->sat_la[ctrl->nsats++] = laddr;
++				qcom_sat_capability(ctrl, laddr);
++			}
++		} else if (mt == SLIM_MSG_MT_SRC_REFERRED_USER ||
++			   mt == SLIM_MSG_MT_DEST_REFERRED_USER) {
++			qcom_sat_rx(ctrl, buf);
+ 		} else {
+ 			dev_err(ctrl->dev, "unexpected message:mc:%x, mt:%x\n",
+ 				mc, mt);
+@@ -472,12 +662,23 @@
+ static void qcom_slim_prg_slew(struct platform_device *pdev,
+ 				struct qcom_slim_ctrl *ctrl)
+ {
++	struct resource *res;
++
+ 	if (!ctrl->slew_reg) {
+-		/* SLEW RATE register for this SLIMbus */
+-		ctrl->slew_reg = devm_platform_ioremap_resource_byname(pdev, "slew");
+-		if (IS_ERR(ctrl->slew_reg))
++		/*
++		 * SLEW RATE register for this SLIMbus. Lumia/MSM8960: it lies inside the TLMM block
++		 * that pinctrl-msm has already requested, so map it without requesting the region
++		 * (devm_platform_ioremap_resource_byname() fails with -EBUSY there).
++		 */
++		res = platform_get_resource_byname(pdev, IORESOURCE_MEM, "slew");
++		ctrl->slew_reg = res ? devm_ioremap(&pdev->dev, res->start, resource_size(res)) : NULL;
++		if (!ctrl->slew_reg) {
++			ctrl->slew_reg = ERR_PTR(-ENOMEM);
+ 			return;
++		}
+ 	}
++	if (IS_ERR(ctrl->slew_reg))
++		return;
+ 
+ 	writel_relaxed(1, ctrl->slew_reg);
+ 	/* Make sure SLIMbus-slew rate enabling goes through */
+@@ -605,6 +806,16 @@
+ 		ctrl->base + FRM_CFG);
+ 	writel(MGR_CFG_ENABLE, ctrl->base + MGR_CFG);
+ 	writel(1, ctrl->base + INTF_CFG);
++	/*
++	 * Lumia: enable the ported generic device inside the MSM manager and give this EE
++	 * (apps, ee 1) its port ownership bits, as downstream slim-msm-ctrl.c does. The LPASS Q6
++	 * satellite looks the PGD up (ADDR_QUERY 217:x:5:0) before it can use SLIMbus ports.
++	 * v1 (MSM8960): PGD_CFG 0x1000, PGD_OWN_EEn 0x1020; v2: 0x800, 0x300c.
++	 */
++	dev_info(ctrl->dev, "controller version 0x%x\n", ver);
++	writel(1, ctrl->base + (ver ? 0x800 : 0x1000));
++	if (!ver)
++		writel(0x3F << 17, ctrl->base + 0x1020 + 4 * 1);
+ 	writel(1, ctrl->base + CFG_PORT(COMP_CFG, ver));
+ 
+ 	pm_runtime_use_autosuspend(&pdev->dev);
+@@ -626,7 +837,7 @@
+ 	return ret;
+ }
+ 
+-static int qcom_slim_remove(struct platform_device *pdev)
++static void qcom_slim_remove(struct platform_device *pdev)
+ {
+ 	struct qcom_slim_ctrl *ctrl = platform_get_drvdata(pdev);
+ 
+@@ -635,7 +846,6 @@
+ 	clk_disable_unprepare(ctrl->rclk);
+ 	clk_disable_unprepare(ctrl->hclk);
+ 	destroy_workqueue(ctrl->rxwq);
+-	return 0;
+ }
+ 
+ /*

@@ -1,0 +1,6 @@
+#!/bin/sh
+# /sbin/poweroff, /sbin/reboot, /sbin/halt on the Lumia (replace busybox links; see lumia-shutdown).
+# "-f" keeps the old immediate behaviour; everything else does a clean shutdown.
+NAME=$(basename "$0")
+for a in "$@"; do [ "$a" = "-f" ] && exec /bin/busybox "$NAME" "$@"; done
+exec /usr/local/sbin/lumia-shutdown "$NAME"

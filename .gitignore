@@ -1,0 +1,54 @@
+# Lumia 925 Linux work dir: version only scripts, sources, patches and notes.
+# Never commit proprietary blobs (firmware, FFU, SBL/UEFI, Windows drivers), builds or logs.
+
+# third-party trees and blobs
+/firmware/
+/donor/
+/emergency/
+/emergency-prg/
+/sbl3/
+/src/
+/WPinternals-master/
+/backup/
+/lumia822-release/
+/smp-build/
+/acpi/
+/re/win-audio/
+/tools/QcProbe/bin/
+/tools/QcProbe/obj/
+/audio/sounds/
+/audio/out/
+/power/out/
+/qcprobe-result*.txt
+
+# build outputs and binaries
+*.ko
+*.o
+*.mod
+*.mod.c
+*.cmd
+*.symvers
+modules.order
+*.efi
+*.efi.*
+zImage*
+*.gz
+*.dtb
+*.dtb.*
+*.img
+*.bin
+*.mbn
+*.hex
+*.ffu
+*.exe
+*.dll
+*.sys
+*.wav
+*.png
+
+# logs and local state
+*.log
+/crashlog/*.log
+*.orig
+.vs/
+/re/hives/

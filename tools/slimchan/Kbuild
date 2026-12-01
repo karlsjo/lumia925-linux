@@ -1,0 +1,2 @@
+obj-m += slimchan.o
+ccflags-y += -I/root/build/linux-7.3/drivers/slimbus

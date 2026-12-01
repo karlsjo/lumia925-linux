@@ -1,0 +1,16 @@
+#!/bin/sh
+# lumia-busvotes: lower the apps processor's RPM votes for DDR (ebi1) and the bus fabrics.
+# The kernel's clk-rpm handoff votes the maximum for all of them, and clk_ignore_unused (needed for this
+# port) keeps it that way. Measured 2026-12-01 with lumia-bms, screen off: ~395 mA -> ~360 mA.
+# Values: /etc/lumia-busvotes ("name rate_hz" per line) overrides the defaults below.
+# Revert at runtime: rmmod lumia_rpmvote (restores max). Disable at boot: touch /etc/lumia-nobusvotes.
+F=/sys/kernel/debug/lumia-rpmvote
+mountpoint -q /sys/kernel/debug || mount -t debugfs none /sys/kernel/debug
+[ -e $F ] || modprobe lumia-rpmvote || exit 1
+if [ -r /etc/lumia-busvotes ]; then
+    grep -v '^#' /etc/lumia-busvotes
+else
+    printf '%s\n' "qdss 0" "cfpb 64000000" "sfpb 32000000" "mmfpb 64000000" "daytona 64000000" \
+        "sfab 64000000" "afab 133000000" "mmfab 133000000" "ebi1 266000000"
+fi | while read -r n r; do [ -n "$n" ] && echo "$n $r" > $F; done
+cat $F | tr '\n' ' '; echo

@@ -1,0 +1,256 @@
+#!/usr/bin/python3
+# Lumia 925: touchscreen -> X pointer translator with two-finger scrolling.
+#
+# Xorg's evdev driver treats the touchscreen as a single-finger absolute pointer and never sees a
+# second finger. This daemon grabs the real device (Synaptics RMI4, multitouch type B, 10 slots)
+# and feeds X a virtual uinput device instead:
+#   one finger   -> absolute pointer + BTN_TOUCH (= button 1), like before
+#   two fingers  -> scroll wheel (REL_WHEEL / REL_HWHEEL), no button press; the content follows the
+#                   fingers ("natural" scrolling, as on a phone)
+#   Back/Start/Search capacitive keys -> passed through unchanged
+# The button press for one finger is held back for PRESS_DELAY so that a second finger landing
+# shortly after the first does not click or start a text selection.
+#
+# lumia-gui starts this before Xorg and points /dev/input/touchscreen at the virtual device.
+#   lumia-touchd [real-device]    (default: the event node named "Synaptics*")
+#
+# Screen off (short press on the power key, lumia-powerkey): while SCREEN_OFF_FLAG exists all touches
+# and keys are swallowed (pocket protection), the key light stays off and the pointer is parked in
+# the bottom-right corner. lumia-powerkey sends SIGUSR1 after changing the flag.
+import os
+import select
+import signal
+import sys
+import time
+
+import evdev
+from evdev import UInput, AbsInfo, ecodes as e
+
+NAME = "Lumia touch (lumia-touchd)"
+PRESS_DELAY = 0.06    # s to wait for a second finger before pressing button 1
+MOVE_SLOP = 12        # px of one-finger movement that presses at once (a drag, not a 2-finger start)
+SCROLL_STEP = 80      # px of two-finger movement per wheel click (48 felt too fast in Firefox)
+KEYS = [e.KEY_BACK, e.KEY_HOMEPAGE, e.KEY_SEARCH]
+# Key backlight: PM8921 LED sinks (leds-pm8058, DT leds-925.dtsi): LED_0 lights Start, LED_1 Back
+# and Search. On at any touch or key press, faded out after KEYLIGHT_TIMEOUT s without one.
+# The old labels are the fallback for a DTB from before the LEDs were named.
+KEYLIGHTS = [["/sys/class/leds/lumia:start-key/brightness", "/sys/class/leds/pm8921:led0/brightness"],
+             ["/sys/class/leds/lumia:back-search-keys/brightness", "/sys/class/leds/pm8921:led1/brightness"]]
+KEYLIGHT_ON = 16          # of 31
+KEYLIGHT_TIMEOUT = 3.0
+KEYLIGHT_FADE = 0.6       # s to dim from KEYLIGHT_ON to off, one brightness step at a time
+SCREEN_OFF_FLAG = "/run/lumia-screen-off"
+
+
+class KeyLight:
+    def __init__(self):
+        self.level = None     # brightness last written
+        self.until = 0.0      # start fading at this time
+        self.next = 0.0       # next fade step
+
+    def write(self, v):
+        if v == self.level:
+            return
+        for paths in KEYLIGHTS:
+            for p in paths:
+                try:
+                    with open(p, "w") as f:
+                        f.write(str(v))
+                    break
+                except OSError:
+                    continue      # try the fallback name; no LED at all: just remember the level
+        self.level = v
+
+    def poke(self):
+        self.until = time.monotonic() + KEYLIGHT_TIMEOUT
+        self.write(KEYLIGHT_ON)   # also cancels a fade in progress
+
+    def deadline(self):
+        return max(self.until, self.next) if self.level else None
+
+    def check(self):
+        now = time.monotonic()
+        if self.level and now >= self.until and now >= self.next:
+            self.write(self.level - 1)
+            self.next = now + KEYLIGHT_FADE / KEYLIGHT_ON
+
+
+def find_device():
+    if len(sys.argv) > 1:
+        return evdev.InputDevice(sys.argv[1])
+    for path in evdev.list_devices():
+        d = evdev.InputDevice(path)
+        if d.name.startswith("Synaptics"):
+            return d
+    sys.exit("lumia-touchd: no Synaptics touchscreen found")
+
+
+def main():
+    # SIGTERM -> normal exit, so the finally block turns the key light off and releases the grab
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+    real = find_device()
+    ax = real.absinfo(e.ABS_MT_POSITION_X)
+    ay = real.absinfo(e.ABS_MT_POSITION_Y)
+    caps = {
+        e.EV_KEY: [e.BTN_TOUCH] + KEYS,
+        e.EV_ABS: [(e.ABS_X, AbsInfo(0, ax.min, ax.max, 0, 0, ax.resolution)),
+                   (e.ABS_Y, AbsInfo(0, ay.min, ay.max, 0, 0, ay.resolution))],
+        e.EV_REL: [e.REL_WHEEL, e.REL_HWHEEL],
+    }
+    ui = UInput(caps, name=NAME, input_props=[e.INPUT_PROP_DIRECT])
+    real.grab()
+
+    slots = {}          # slot -> [x, y] for fingers that are down
+    cur = 0             # current MT slot
+    mode = "idle"       # idle | pending | pointer | scroll
+    pending_since = 0.0
+    start = (0, 0)      # where the single finger went down (pending)
+    pressed = False
+    acc = [0.0, 0.0]    # two-finger movement not yet turned into wheel clicks
+    last_c = None       # last two-finger centroid
+
+    def emit_pos(x, y):
+        ui.write(e.EV_ABS, e.ABS_X, x)
+        ui.write(e.EV_ABS, e.ABS_Y, y)
+
+    def press(on):
+        nonlocal pressed
+        if pressed != on:
+            ui.write(e.EV_KEY, e.BTN_TOUCH, 1 if on else 0)
+            pressed = on
+
+    def frame():
+        nonlocal mode, pending_since, start, last_c
+        fingers = list(slots.values())
+        n = len(fingers)
+        if n == 0:
+            if mode == "pending":        # quick tap: press and release now
+                press(True); ui.syn()
+            press(False)
+            mode, last_c = "idle", None
+            acc[0] = acc[1] = 0.0
+        elif n == 1 and mode in ("idle", "pending", "pointer"):
+            x, y = fingers[0]
+            emit_pos(x, y)
+            if mode == "idle":
+                mode, pending_since, start = "pending", time.monotonic(), (x, y)
+            elif mode == "pending" and (abs(x - start[0]) > MOVE_SLOP or abs(y - start[1]) > MOVE_SLOP):
+                mode = "pointer"
+                press(True)
+        elif n >= 2:
+            cx = sum(f[0] for f in fingers) / n
+            cy = sum(f[1] for f in fingers) / n
+            if mode != "scroll":
+                press(False)             # no click/selection from the first finger
+                mode, last_c = "scroll", (cx, cy)
+                acc[0] = acc[1] = 0.0
+                emit_pos(int(cx), int(cy))   # scroll the widget under the fingers
+            else:
+                acc[0] += cx - last_c[0]
+                acc[1] += cy - last_c[1]
+                last_c = (cx, cy)
+                # fingers move up (dy < 0) -> content moves up -> scroll down (wheel -1)
+                while acc[1] >= SCROLL_STEP:
+                    ui.write(e.EV_REL, e.REL_WHEEL, 1); acc[1] -= SCROLL_STEP
+                while acc[1] <= -SCROLL_STEP:
+                    ui.write(e.EV_REL, e.REL_WHEEL, -1); acc[1] += SCROLL_STEP
+                while acc[0] >= SCROLL_STEP:
+                    ui.write(e.EV_REL, e.REL_HWHEEL, -1); acc[0] -= SCROLL_STEP
+                while acc[0] <= -SCROLL_STEP:
+                    ui.write(e.EV_REL, e.REL_HWHEEL, 1); acc[0] += SCROLL_STEP
+        # n == 1 after a scroll: stay in scroll mode until every finger is up
+        ui.syn()
+
+    light = KeyLight()
+    light.write(0)
+
+    # SIGUSR1 (from lumia-powerkey) wakes the select() through this pipe
+    wake_r, wake_w = os.pipe()
+    os.set_blocking(wake_r, False)
+    os.set_blocking(wake_w, False)
+    signal.signal(signal.SIGUSR1, lambda *_: None)
+    signal.set_wakeup_fd(wake_w)
+    screen_off = False
+
+    def check_screen():
+        nonlocal screen_off, mode, last_c
+        off = os.path.exists(SCREEN_OFF_FLAG)
+        if off and not screen_off:
+            press(False)
+            mode, last_c = "idle", None
+            emit_pos(ax.max, ay.max)     # park the (software) cursor in the corner
+            ui.syn()
+            light.write(0)
+        if off != screen_off:
+            print(time.strftime("%Y-%m-%d %H:%M:%S"), "screen", "off: input blocked" if off else "on",
+                  flush=True)
+        screen_off = off
+
+    check_screen()
+    try:
+        while True:
+            now = time.monotonic()
+            deadlines = []
+            if mode == "pending":
+                deadlines.append(pending_since + PRESS_DELAY)
+            if light.deadline() is not None:
+                deadlines.append(light.deadline())
+            timeout = max(0.0, min(deadlines) - now) if deadlines else None
+            r, _, _ = select.select([real.fd, wake_r], [], [], timeout)
+            if wake_r in r:
+                try:
+                    while os.read(wake_r, 64):
+                        pass
+                except BlockingIOError:
+                    pass
+                check_screen()
+            if real.fd not in r:
+                if mode == "pending" and time.monotonic() >= pending_since + PRESS_DELAY:
+                    mode = "pointer"     # no second finger came: it is a press
+                    press(True); ui.syn()
+                light.check()
+                continue
+            check_screen()
+            if screen_off:
+                # keep the slot table current so the first touch after waking starts clean
+                for ev in real.read():
+                    if ev.type == e.EV_ABS and ev.code == e.ABS_MT_SLOT:
+                        cur = ev.value
+                    elif ev.type == e.EV_ABS and ev.code == e.ABS_MT_TRACKING_ID:
+                        if ev.value < 0:
+                            slots.pop(cur, None)
+                        else:
+                            slots[cur] = [0, 0]
+                continue
+            light.poke()
+            for ev in real.read():
+                if ev.type == e.EV_ABS:
+                    if ev.code == e.ABS_MT_SLOT:
+                        cur = ev.value
+                    elif ev.code == e.ABS_MT_TRACKING_ID:
+                        if ev.value < 0:
+                            slots.pop(cur, None)
+                        else:
+                            slots[cur] = [0, 0]
+                    elif ev.code == e.ABS_MT_POSITION_X and cur in slots:
+                        slots[cur][0] = ev.value
+                    elif ev.code == e.ABS_MT_POSITION_Y and cur in slots:
+                        slots[cur][1] = ev.value
+                elif ev.type == e.EV_KEY and ev.code in KEYS:
+                    ui.write(e.EV_KEY, ev.code, ev.value); ui.syn()
+                elif ev.type == e.EV_SYN and ev.code == e.SYN_REPORT:
+                    frame()
+                elif ev.type == e.EV_SYN and ev.code == e.SYN_DROPPED:
+                    slots.clear()        # resync: treat as all fingers up
+                    frame()
+    finally:
+        light.write(0)
+        try:
+            real.ungrab()
+        except OSError:
+            pass
+        ui.close()
+
+
+if __name__ == "__main__":
+    main()

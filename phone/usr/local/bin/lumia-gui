@@ -1,0 +1,61 @@
+#!/bin/sh
+# Lumia 925: start XFCE on the phone screen and x11vnc for remote control from the PC.
+#   lumia-gui        start (Xorg on vt2 + XFCE, then x11vnc)
+#   lumia-gui stop   stop x11vnc, XFCE and Xorg (back to the text console)
+# x11vnc listens on the USB address only (192.168.42.1), so only the PC on the cable can connect.
+export HOME=/root
+if [ "$1" = stop ]; then
+    /usr/local/bin/lumia-vnc stop >/dev/null 2>&1
+    killall xfce4-session 2>/dev/null; sleep 2; killall Xorg 2>/dev/null
+    chvt 1 2>/dev/null; echo "GUI stopped."; exit 0
+fi
+# Touchscreen: Synaptics RMI4 on I2C3 (DT node touchscreen@4b). No udev, so load the modules here
+# and give Xorg a stable name for the event node (10-lumia-fbdev.conf uses /dev/input/touchscreen).
+modprobe -a evdev rmi_i2c 2>/dev/null
+# key backlight LEDs (PM8921 LED sinks, used by lumia-touchd)
+modprobe leds-pm8058 2>/dev/null
+for i in $(seq 1 50); do
+    EV=$(awk '/^N: Name="Synaptics/{f=1} f && /^H: Handlers=/{match($0,/event[0-9]+/); print substr($0,RSTART,RLENGTH); exit}' \
+        /proc/bus/input/devices)
+    [ -n "$EV" ] && [ -e /dev/input/$EV ] && break; sleep 0.2
+done
+# lumia-touchd (two-finger scrolling) grabs the real device and offers X a virtual one instead; if it
+# can't run, X uses the real device directly (single-finger pointer, no scrolling).
+TS=$EV
+if [ -n "$EV" ] && [ -x /usr/local/bin/lumia-touchd ] && [ ! -e /etc/lumia-notouchd ]; then
+    # running = its virtual device exists (pgrep -f would also match any shell whose command line
+    # mentions the path, e.g. an SSH session)
+    grep -q '^N: Name="Lumia touch' /proc/bus/input/devices ||
+        /usr/local/bin/lumia-touchd /dev/input/$EV >> /var/log/lumia-touchd.log 2>&1 &
+    for i in $(seq 1 50); do
+        V=$(awk '/^N: Name="Lumia touch/{f=1} f && /^H: Handlers=/{match($0,/event[0-9]+/); print substr($0,RSTART,RLENGTH); exit}' \
+            /proc/bus/input/devices)
+        [ -n "$V" ] && [ -e /dev/input/$V ] && break; sleep 0.2
+    done
+    [ -n "$V" ] && TS=$V || echo "lumia-touchd did not start, using the touchscreen directly"
+fi
+if [ -n "$TS" ]; then ln -sf $TS /dev/input/touchscreen; else echo "no touchscreen found (continuing, VNC only)"; fi
+mkdir -p /run/dbus
+[ -S /run/dbus/system_bus_socket ] || dbus-daemon --system
+# Firefox only exposes text-field focus over AT-SPI with this set; Onboard's auto-show depends on it.
+export GNOME_ACCESSIBILITY=1
+if ! pgrep -x Xorg >/dev/null; then
+    # stale xauth locks (left when a session was killed during xauth) make startx hang in
+    # "timeout in locking authority file" and the session then fails with an invalid cookie
+    rm -f /root/.Xauthority-c /root/.Xauthority-l /tmp/.X0-lock /tmp/.X11-unix/X0
+    startx /usr/bin/dbus-launch --exit-with-session /usr/bin/startxfce4 -- :0 vt2 -nolisten tcp \
+        > /var/log/lumia-gui.log 2>&1 &
+fi
+for i in $(seq 1 60); do [ -S /tmp/.X11-unix/X0 ] && break; sleep 1; done
+[ -S /tmp/.X11-unix/X0 ] || { echo "Xorg did not start, see /var/log/lumia-gui.log and /var/log/Xorg.0.log"; exit 1; }
+sleep 5
+# X blanks the screen after 10 min idle and nothing here can wake fbdev reliably: keep it on.
+DISPLAY=:0 XAUTHORITY=$(tr '\0' '\n' < /proc/$(pgrep -x Xorg | head -1)/cmdline | sed -n '/^-auth$/{n;p}') \
+    xset s off s noblank -dpms 2>/dev/null
+# VNC (remote view from the PC) only on demand: "lumia-vnc" starts it, "lumia-vnc stop" ends it.
+# touch /etc/lumia-vnc to start it with the GUI every time.
+if [ -e /etc/lumia-vnc ]; then
+    /usr/local/bin/lumia-vnc
+else
+    echo "GUI up on the phone screen. VNC is off (start it with: lumia-vnc)"
+fi

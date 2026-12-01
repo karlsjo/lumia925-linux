@@ -1,0 +1,92 @@
+/* Lumia 925 (RM-892) touchscreen, from the phone's own ACPI DSDT:
+ *   \_SB.TCH1 "NOKIA_TOUCH": I2C3 (GSBI3 QUP 0x16280000, GIC SPI 151), addr 0x4b, 400 kHz,
+ *   IRQ TLMM GPIO 11 (edge, active low), GpioIo GPIO 50 (reset, driven high in D0, 150 ms delay)
+ *   PEP D0 votes: S4 1.8 V, S8 2.2 V, LVS4, L9 2.85 V.
+ * The chip is a Synaptics RMI4 (manufacturer 0x01, product "PLG0168-02"), probed by hand:
+ *   page 0: F34 flash, F01 control, F12 2D sensor; page 1: F54; page 2: F1A 0D buttons;
+ *   page 3: F55; page 4: F51.
+ * Without power (L9/LVS4) the chip does not ACK at all. rmi_i2c has no reset GPIO handling,
+ * so GPIO 50 is hogged high (released) and the chip does its own power-on reset. */
+&{/soc/rpm@108000/regulators} {
+	ts_l9: l9 {
+		regulator-min-microvolt = <2850000>;
+		regulator-max-microvolt = <2850000>;
+		bias-pull-down;
+	};
+	ts_lvs4: lvs4 {
+		bias-pull-down;
+	};
+};
+
+&{/soc/pinctrl@800000} {
+	i2c3_default: i2c3-default-state {
+		i2c3-pins {
+			pins = "gpio16", "gpio17";
+			function = "gsbi3";
+			drive-strength = <8>;
+			bias-disable;
+		};
+	};
+	touch-reset-hog {
+		gpio-hog;
+		gpios = <50 0>;
+		output-high;
+		line-name = "touch-reset-n";
+	};
+};
+
+&{/soc} {
+	gsbi@16200000 {
+		compatible = "qcom,gsbi-v1.0.0";
+		reg = <0x16200000 0x100>;
+		ranges;
+		cell-index = <3>;
+		clocks = <0x17 149>;		/* GSBI3_H_CLK */
+		clock-names = "iface";
+		#address-cells = <1>;
+		#size-cells = <1>;
+		qcom,mode = <2>;		/* I2C */
+
+		i2c@16280000 {
+			compatible = "qcom,i2c-qup-v1.1.1";
+			reg = <0x16280000 0x1000>;
+			pinctrl-0 = <&i2c3_default>;
+			pinctrl-names = "default";
+			interrupts = <0 151 4>;
+			clocks = <0x17 188>, <0x17 149>;	/* GSBI3_QUP_CLK, GSBI3_H_CLK */
+			clock-names = "core", "iface";
+			clock-frequency = <400000>;
+			#address-cells = <1>;
+			#size-cells = <0>;
+
+			touchscreen@4b {
+				compatible = "syna,rmi4-i2c";
+				reg = <0x4b>;
+				interrupt-parent = <0x0d>;
+				interrupts = <11 2>;		/* GPIO 11, falling edge */
+				vdd-supply = <&ts_l9>;
+				vio-supply = <&ts_lvs4>;
+				syna,startup-delay-ms = <150>;
+				#address-cells = <1>;
+				#size-cells = <0>;
+
+				rmi4-f01@1 {
+					reg = <0x01>;
+					syna,nosleep-mode = <1>;
+				};
+
+				rmi4-f12@12 {
+					reg = <0x12>;
+					syna,sensor-type = <1>;	/* touchscreen */
+				};
+
+				/* F1A 0D capacitive keys below the screen (CONFIG_RMI4_F1A, rmi_f1a.c).
+				 * Bits count from the right (tested): bit 0 Search, bit 1 Start, bit 2 Back. */
+				rmi4-f1a@1a {
+					reg = <0x1a>;
+					linux,keycodes = <217 172 158>;	/* KEY_SEARCH KEY_HOMEPAGE KEY_BACK */
+				};
+			};
+		};
+	};
+};

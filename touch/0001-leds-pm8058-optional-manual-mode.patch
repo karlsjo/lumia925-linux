@@ -1,0 +1,21 @@
+--- a/drivers/leds/leds-pm8058.c	2026-11-29 19:39:51.094667963 +0100
++++ b/drivers/leds/leds-pm8058.c	2026-11-29 19:39:51.114738543 +0100
+@@ -116,6 +116,18 @@
+ 		return -EINVAL;
+ 	}
+ 
++	/*
++	 * Bits 2:0 of a common LED control register select what drives the sink: 0 = manual (the
++	 * current in bits 7:3), otherwise an LPG/PWM channel. Firmware may leave a sink on a PWM
++	 * source that nothing runs, so brightness writes have no visible effect.
++	 */
++	if (led->ledtype == PM8058_LED_TYPE_COMMON &&
++	    of_property_read_bool(np, "lumia,manual-mode")) {
++		ret = regmap_update_bits(map, led->reg, 0x07, 0);
++		if (ret)
++			return dev_err_probe(dev, ret, "failed to select manual mode\n");
++	}
++
+ 	led->cdev.brightness_set = pm8058_led_set;
+ 	led->cdev.brightness_get = pm8058_led_get;
+ 	if (led->ledtype == PM8058_LED_TYPE_COMMON)

@@ -1,0 +1,61 @@
+--- drivers/soc/qcom/spm.c.orig	2026-11-30 20:27:23.377833044 +0100
++++ drivers/soc/qcom/spm.c	2026-11-30 20:27:23.412147760 +0100
+@@ -253,6 +253,21 @@
+ 	.ramp_delay = 1250,
+ };
+ 
++/* SPM register data for MSM8960 (Lumia 925): sequences as 8064 (= downstream board-8960.c
++ * spm_wfi_cmd_sequence + spm_power_collapse_without_rpm), PMIC delay/data from downstream msm_spm_data.
++ * No set_vdd: the CPU voltage is left to the firmware (no SAW regulator). */
++static const struct spm_reg_data spm_reg_8960_cpu = {
++	.reg_offset = spm_reg_offset_v1_1,
++	.spm_cfg = 0x1F,
++	.pmic_dly = 0x02020204,
++	.pmic_data[0] = 0x0060009C,
++	.pmic_data[1] = 0x0000001C,
++	.seq = { 0x03, 0x0F, 0x00, 0x24, 0x54, 0x10, 0x09, 0x03, 0x01,
++		0x10, 0x54, 0x30, 0x0C, 0x24, 0x30, 0x0F },
++	.start_index[PM_SLEEP_MODE_STBY] = 0,
++	.start_index[PM_SLEEP_MODE_SPC] = 2,
++};
++
+ static inline void spm_register_write(struct spm_driver_data *drv,
+ 					enum spm_reg reg, u32 val)
+ {
+@@ -501,6 +516,8 @@
+ 	  .data = &spm_reg_8974_8084_cpu },
+ 	{ .compatible = "qcom,apq8064-saw2-v1.1-cpu",
+ 	  .data = &spm_reg_8064_cpu },
++	{ .compatible = "qcom,msm8960-saw2-cpu",
++	  .data = &spm_reg_8960_cpu },
+ 	{ },
+ };
+ MODULE_DEVICE_TABLE(of, spm_match_table);
+--- drivers/cpuidle/cpuidle-qcom-spm.c.orig	2026-11-30 20:27:23.379796328 +0100
++++ drivers/cpuidle/cpuidle-qcom-spm.c	2026-11-30 20:27:23.413115852 +0100
+@@ -24,6 +24,9 @@
+ 
+ #include "dt_idle_states.h"
+ 
++static bool spc_default_on;
++module_param(spc_default_on, bool, 0444);
++
+ struct cpuidle_qcom_spm_data {
+ 	struct cpuidle_driver cpuidle_driver;
+ 	struct spm_driver_data *spm;
+@@ -124,6 +127,15 @@
+ 	if (ret <= 0)
+ 		return ret ? : -ENODEV;
+ 
++	/* Lumia: deep idle states start disabled (enable via cpuN/cpuidle/stateM/disable = 0) unless
++	 * qcom_spm_cpuidle.spc_default_on=1, so a firmware that cannot resume from SPC cannot brick the boot */
++	if (!spc_default_on) {
++		int i;
++
++		for (i = 1; i < data->cpuidle_driver.state_count; i++)
++			data->cpuidle_driver.states[i].flags |= CPUIDLE_FLAG_OFF;
++	}
++
+ 	return cpuidle_register(&data->cpuidle_driver, NULL);
+ }
+ 

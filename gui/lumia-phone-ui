@@ -1,0 +1,47 @@
+#!/bin/sh
+# Lumia 925: adapt the XFCE desktop to a 4.5" 768x1280 (~330 dpi) touch screen.
+# Run inside the XFCE session (or over SSH: it picks up the session's environment).
+# The first run saves the old settings to ~/.config/xfce4.pre-phone-ui (restore: copy back, log out).
+if [ -z "$DBUS_SESSION_BUS_ADDRESS" ]; then
+    P=$(pgrep -x xfce4-session | head -1)
+    [ -n "$P" ] || { echo "no XFCE session running"; exit 1; }
+    eval "$(tr '\0' '\n' < /proc/$P/environ | grep -E '^(DISPLAY|XAUTHORITY|DBUS_SESSION_BUS_ADDRESS)=' | sed 's/^/export /')"
+fi
+[ -d ~/.config/xfce4.pre-phone-ui ] || cp -a ~/.config/xfce4 ~/.config/xfce4.pre-phone-ui
+x() { xfconf-query -c "$1" -p "$2" -n -t "$3" -s "$4" 2>/dev/null || xfconf-query -c "$1" -p "$2" -s "$4"; }
+
+# Everything bigger: 168 dpi = 1.75x the 96 dpi XFCE assumes (2x leaves too little room at 768 px).
+x xsettings /Xft/DPI int 168
+x xsettings /Gtk/CursorThemeSize int 40
+# title bar buttons large enough for a finger
+x xfwm4 /general/theme string Default-xhdpi
+x xfwm4 /general/title_font string "Sans Bold 9"
+# desktop icons
+x xfce4-desktop /desktop-icons/icon-size int 64
+
+# One panel at the top. The default bottom dock (panel 2) sits under the docked on-screen keyboard:
+# Onboard shrinks the work area for windows, but panels keep their position. Its launchers
+# (terminal, file manager, browser, app finder) move to the top panel; the workspace pager goes.
+#   1 applications menu, 13-16 launchers, 2 tasklist, 3 expanding separator, 6 systray,
+#   8 clock, 10 actions (log out / shut down)
+# (not "-p /panels -rR": that also wipes everything under /panels/panel-1)
+xfconf-query -c xfce4-panel -p /panels -t int -s 1 -a
+xfconf-query -c xfce4-panel -p /panels/panel-2 -rR 2>/dev/null
+x xfce4-panel /panels/panel-1/position string "p=6;x=0;y=0"
+x xfce4-panel /panels/panel-1/length uint 100
+x xfce4-panel /panels/panel-1/position-locked bool true
+x xfce4-panel /panels/dark-mode bool true
+xfconf-query -c xfce4-panel -p /panels/panel-1/plugin-ids -rR
+xfconf-query -c xfce4-panel -p /panels/panel-1/plugin-ids \
+    -n -t int -s 1 -t int -s 13 -t int -s 14 -t int -s 15 -t int -s 16 \
+    -t int -s 2 -t int -s 3 -t int -s 6 -t int -s 8 -t int -s 10
+x xfce4-panel /panels/panel-1/size uint 44
+x xfce4-panel /panels/panel-1/icon-size uint 0
+# tasklist keeps its labels: with show-labels=false it showed no buttons at all here
+xfconf-query -c xfce4-panel -p /plugins/plugin-2/show-labels -r 2>/dev/null
+# clock: time only
+x xfce4-panel /plugins/plugin-8/digital-layout uint 3
+x xfce4-panel /plugins/plugin-8/digital-time-format string "%H:%M"
+
+xfce4-panel -r
+echo "phone UI applied (DPI 168, one top panel). Restart open programs to see the new size."

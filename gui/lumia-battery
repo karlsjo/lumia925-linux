@@ -1,0 +1,21 @@
+#!/bin/sh
+# Lumia 925: battery for the XFCE panel (xfce4-genmon-plugin). No upower/udev on this system, so read
+# the PM8921 charger driver's sysfs directly. Capacity is a voltage estimate (no fuel gauge driver yet).
+B=/sys/class/power_supply/battery
+[ -d $B ] || { echo "<txt>no bat</txt>"; exit 0; }
+CAP=$(cat $B/capacity 2>/dev/null)
+ST=$(cat $B/status 2>/dev/null)
+MV=$(( $(cat $B/voltage_now 2>/dev/null || echo 0) / 1000 ))
+T=$(cat $B/temp 2>/dev/null)
+USB=$(cat /sys/class/power_supply/usb/online 2>/dev/null)
+case $ST in
+    Charging) ICON="⚡" ;;
+    Full)     ICON="✓" ;;
+    *)        ICON="" ;;
+esac
+echo "<txt> ${ICON}${CAP}% </txt>"
+echo "<tool>Battery: ${CAP}% (voltage estimate)
+Status: ${ST}
+Voltage: ${MV} mV
+Temperature: $((T / 10)).$((T % 10)) °C
+USB power: $([ "$USB" = 1 ] && echo yes || echo no)</tool>"

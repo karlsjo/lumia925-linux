@@ -1,0 +1,61 @@
+﻿diff --git a/WPinternals/ViewModels/PhoneNotifierViewModel.cs b/WPinternals/ViewModels/PhoneNotifierViewModel.cs
+index 65714b8..dcd1d38 100644
+--- a/WPinternals/ViewModels/PhoneNotifierViewModel.cs
++++ b/WPinternals/ViewModels/PhoneNotifierViewModel.cs
+@@ -417,7 +417,28 @@ namespace WPinternals
+                     {
+                         USBDeviceInfo DeviceInfo = Array.Find(USBDevice.GetDevices(((USBNotifier)sender).Guid), (d) => string.Equals(d.DevicePath, e.DevicePath, StringComparison.CurrentCultureIgnoreCase));
+ 
+-                        if ((DeviceInfo.BusName == "QHSUSB_DLOAD") || (DeviceInfo.BusName == "QHSUSB__BULK") || ((DeviceInfo.BusName?.Length == 0) && (LastInterface != PhoneInterfaces.Qualcomm_Download))) // TODO: Separate for Sahara!
++                        // Windows caches the bus-reported description per device instance. When a Qualcomm PBL (QHSUSB_DLOAD)
++                        // starts an ARMPRG loader, the device re-enumerates with the same VID/PID on the same port, and the cached
++                        // BusName can still say "QHSUSB_DLOAD". Prefer the product string read live from the USB device descriptor.
++                        string LiveProduct = null;
++                        try
++                        {
++                            using USBDevice ProbeDevice = new(e.DevicePath);
++                            LiveProduct = ProbeDevice.Descriptor?.Product;
++                        }
++                        catch (Exception ex)
++                        {
++                            LogFile.LogException(ex, LogType.FileOnly);
++                        }
++
++                        string BusName = DeviceInfo.BusName;
++                        if (!string.IsNullOrEmpty(LiveProduct) && !string.Equals(LiveProduct, BusName, StringComparison.Ordinal))
++                        {
++                            LogFile.Log("Bus name reported by Windows (" + (BusName ?? "<null>") + ") differs from live USB product string (" + LiveProduct + "). Using live value.", LogType.FileAndConsole);
++                            BusName = LiveProduct;
++                        }
++
++                        if ((BusName == "QHSUSB_DLOAD") || (BusName == "QHSUSB__BULK") || ((BusName?.Length == 0) && (LastInterface != PhoneInterfaces.Qualcomm_Download))) // TODO: Separate for Sahara!
+                         {
+                             CurrentInterface = PhoneInterfaces.Qualcomm_Download;
+                             CurrentDevicePath = e.DevicePath;
+@@ -426,7 +447,7 @@ namespace WPinternals
+                             LogFile.Log("Found device on interface: " + ((USBNotifier)sender).Guid.ToString(), LogType.FileOnly);
+                             LogFile.Log("Device path: " + e.DevicePath, LogType.FileOnly);
+                             LogFile.Log("Connected device: Lumia", LogType.FileAndConsole);
+-                            if (DeviceInfo.BusName?.Length == 0)
++                            if (BusName?.Length == 0)
+                             {
+                                 LogFile.Log("Driver does not show busname, assume mode: Qualcomm Emergency Download 9008", LogType.FileAndConsole);
+                             }
+@@ -435,7 +456,7 @@ namespace WPinternals
+                                 LogFile.Log("Mode: Qualcomm Emergency Download 9008", LogType.FileAndConsole);
+                             }
+                         }
+-                        else if ((DeviceInfo.BusName == "QHSUSB_ARMPRG") || ((DeviceInfo.BusName?.Length == 0) && (LastInterface == PhoneInterfaces.Qualcomm_Download)))
++                        else if ((BusName == "QHSUSB_ARMPRG") || ((BusName?.Length == 0) && (LastInterface == PhoneInterfaces.Qualcomm_Download)))
+                         {
+                             CurrentInterface = PhoneInterfaces.Qualcomm_Flash;
+                             CurrentDevicePath = e.DevicePath;
+@@ -444,7 +465,7 @@ namespace WPinternals
+                             LogFile.Log("Found device on interface: " + ((USBNotifier)sender).Guid.ToString(), LogType.FileOnly);
+                             LogFile.Log("Device path: " + e.DevicePath, LogType.FileOnly);
+                             LogFile.Log("Connected device: Lumia", LogType.FileAndConsole);
+-                            if (DeviceInfo.BusName?.Length == 0)
++                            if (BusName?.Length == 0)
+                             {
+                                 LogFile.Log("Driver does not show busname, assume mode: Qualcomm Emergency Flash 9008", LogType.FileAndConsole);
+                             }

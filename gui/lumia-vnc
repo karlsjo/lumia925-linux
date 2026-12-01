@@ -1,0 +1,24 @@
+#!/bin/sh
+# Lumia 925: VNC access to the phone's desktop (x11vnc), on demand.
+#   lumia-vnc        start (USB only: 192.168.42.1:5900, no password)
+#   lumia-vnc stop   stop
+# lumia-gui starts it by itself only when /etc/lumia-vnc exists.
+if [ "$1" = stop ]; then
+    killall x11vnc 2>/dev/null && echo "VNC stopped." || echo "VNC was not running."
+    exit 0
+fi
+XPID=$(pgrep -x Xorg | head -1)
+[ -n "$XPID" ] || { echo "The GUI is not running (start it with: lumia-gui)"; exit 1; }
+# This x11vnc build ignores -noipv6/-listen6 and always listens on [::]:5900 without a password.
+# Keep IPv6 off on Wi-Fi so the desktop can't be reached from the wireless network (start.sh
+# already sets "default" at boot, before wlan0 exists; repeated here for a manual start).
+sysctl -q -w net.ipv6.conf.default.disable_ipv6=1 2>/dev/null
+sysctl -q -w net.ipv6.conf.wlan0.disable_ipv6=1 2>/dev/null
+if pgrep -x x11vnc >/dev/null; then
+    echo "VNC already running: 192.168.42.1:5900 (USB only)"; exit 0
+fi
+# startx passes its cookie file to Xorg as "-auth <file>"; x11vnc's "-auth guess" doesn't find it here
+XAUTH=$(tr '\0' '\n' < /proc/$XPID/cmdline | sed -n '/^-auth$/{n;p}')
+x11vnc -display :0 -auth "${XAUTH:-guess}" -forever -shared -nopw \
+    -listen 192.168.42.1 -listen6 ::1 -rfbport 5900 -bg -o /var/log/x11vnc.log >/dev/null 2>&1
+echo "VNC: 192.168.42.1:5900 (USB only)"

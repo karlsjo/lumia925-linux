@@ -1,0 +1,30 @@
+# Lumia 925 test: switch the WCD9310 clock block from external MCLK to its internal RC oscillator
+# (tabla_codec_enable_clock_block(config_mode=1) in downstream wcd9310.c). Diagnoses a missing MCLK.
+# clock block off
+u 109 04 00
+d 50
+u 109 02 02
+u 108 05 00
+d 50
+# enable_config_mode(1)
+u 1f7 10 00
+w 105 17
+d 10
+u 1f7 80 80
+u 1f8 80 80
+d 10
+u 1f8 80 00
+d 10000
+u 108 08 08
+# switch to RCO
+w 109 02
+d 1000
+u 108 01 01
+u 109 02 00
+u 109 04 04
+u 30f 01 01
+d 50
+r 105 1
+r 108 2
+r 1f7 2
+r 30f 1
