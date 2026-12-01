@@ -34,6 +34,14 @@ modprobe lumia-pshold; modprobe pmic8xxx-pwrkey
 C1=/sys/devices/system/cpu/cpu1/online
 [ -w $C1 ] && [ ! -e /etc/lumia-nosmp ] && (sleep 2; echo 1 > $C1; echo "=== $(date) CPU1 online") &
 
+# CPU power collapse (SPM, Windows SAW values; power/SLEEP-RE.md): the kernel boots with the cpuidle
+# state "spc" disabled; enable it 30 s in, once SSH and CPU1 are up, so a resume problem costs one
+# reboot. Idle current 290 -> ~135 mA. touch /etc/lumia-nospc to disable.
+[ ! -e /etc/lumia-nospc ] && (sleep 30
+    for d in /sys/devices/system/cpu/cpu[0-9]*/cpuidle/state1; do
+        [ "$(cat $d/name 2>/dev/null)" = spc ] && echo 0 > $d/disable
+    done; echo "=== $(date) power collapse (spc) enabled") &
+
 # Speaker audio (ALSA card "Lumia925", /usr/local/bin/lumia-audio-up): started 30 s in, after CPU1 is
 # online, then plays the startup chime (/usr/local/share/sounds/lumia-startup.wav; touch
 # /etc/lumia-nostartsound to skip it). Log: /var/log/lumia-audio.log. touch /etc/lumia-noaudio to disable.

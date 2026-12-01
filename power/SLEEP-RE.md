@@ -82,6 +82,6 @@ address is set elsewhere (HAL/UEFI); Linux sets its own with `qcom_scm_set_warm_
   for the minutes tested. Wi-Fi latency unchanged (1-4 ms to the router). One burst of 3 Wi-Fi
   re-associations (preceded by `hal_start_scan err=5`) right after enabling CPU0 SPC, then stable -
   watch this in the soak test.
-* Not yet tested: audio playback under SPC (needs the user's OK: audible), long soak, touch/power
-  key wake while collapsed (needs the user). Next: soak, then enable from start.sh (delayed, with an
-  opt-out flag), then L2 retention / RPM-assisted modes.
+* Audio under SPC (silent stream, user approved): 467 periods/10 s with SPC = 466 without, no xruns.
+* Enabled at boot from start.sh 30 s in (/etc/lumia-nospc disables). Not yet tested: long soak, touch/power
+  key wake while collapsed (needs the user). Next: soak, then L2 retention / RPM-assisted modes.
