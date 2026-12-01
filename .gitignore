@@ -52,3 +52,4 @@ zImage*
 *.orig
 .vs/
 /re/hives/
+/re/win-power/

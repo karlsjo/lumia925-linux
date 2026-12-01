@@ -1,0 +1,4 @@
+#!/bin/bash
+# strrange.sh FROM TO -> all UTF-16LE strings of QCpep8960.sys with file offset in [FROM, TO)
+F=/mnt/c/Users/karls/Lumia925/re/win-power/QCpep8960.sys
+strings -n 3 -t x -el "$F" | awk -v a=$(($1)) -v b=$(($2)) '{o=strtonum("0x"$1)} o>=a && o<b'
