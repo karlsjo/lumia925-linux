@@ -7,10 +7,21 @@ export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 lsmod | grep -q lumia_bms || modprobe lumia-bms
 cc() { cut -d' ' -f2 $F; }
 rtc() { cat /sys/class/rtc/rtc0/since_epoch; }
+# the screen must be off for a fair measurement: ask lumia-powerkey for an idle screen-off (SIGUSR2)
+SCREEN_OFF=/run/lumia-screen-off
+if [ ! -e $SCREEN_OFF ]; then
+    for p in /proc/[0-9]*; do
+        case "$(tr '\000' ' ' < $p/cmdline 2>/dev/null)" in
+            "python3 /usr/local/bin/lumia-powerkey"*) kill -USR2 ${p#/proc/};;
+        esac
+    done
+    sleep 3
+fi
+scr=$( [ -e $SCREEN_OFF ] && echo off || echo ON )
 sync
 c0=$(cc); r0=$(rtc)
 echo 0 > $W; echo +$N > $W
-echo "=== $(date +%T) suspend (freeze) for $N s, cc0=$c0, spc disable: $(cat /sys/devices/system/cpu/cpu*/cpuidle/state1/disable | tr '\n' ' ')" >> $L
+echo "=== $(date +%T) suspend (freeze) for $N s, screen $scr, cc0=$c0, spc disable: $(cat /sys/devices/system/cpu/cpu*/cpuidle/state1/disable | tr '\n' ' ')" >> $L
 echo freeze > /sys/power/state; rc=$?
 c1=$(cc); r1=$(rtc)
 python3 -c "
