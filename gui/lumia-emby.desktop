@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Emby
+Comment=Spela film och musik från Emby-servern
+Exec=/usr/local/bin/lumia-emby
+Icon=multimedia-player
+Categories=AudioVideo;Player;
+Terminal=false

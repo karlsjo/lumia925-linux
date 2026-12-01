@@ -1,0 +1,414 @@
+#!/usr/bin/env python3
+# Lumia 925: small touch client for an Emby server (/usr/local/bin/lumia-emby).
+#   * log in on the phone (server, user, password); only the access token is stored, in
+#     ~/.config/lumia-emby/auth.json (mode 600)
+#   * browse libraries -> folders / series / seasons / albums; tap to play
+#   * video (movies, episodes): mpv full screen, HLS transcoded by the server to H.264 <= 768 px wide
+#     (the phone decodes in software; 768 = screen width, mpv shows video unscaled)
+#   * music: the album / folder from the tapped track on plays as an mpv playlist (audio only) with
+#     a "now playing" bar; keeps playing with the screen off (lumia-powerkey does not suspend
+#     while audio plays)
+import json, os, socket, subprocess, threading, time, urllib.parse, urllib.request, uuid
+
+import gi
+gi.require_version("Gtk", "3.0")
+from gi.repository import Gtk, GLib, Pango
+
+APP = "Lumia Emby"
+CONF_DIR = os.path.expanduser("~/.config/lumia-emby")
+AUTH = os.path.join(CONF_DIR, "auth.json")
+MPV_SOCK = "/tmp/lumia-emby-mpv.sock"
+VIDEO_TYPES = {"Movie", "Episode", "Video", "MusicVideo", "Trailer"}
+CSS = b"""
+* { font-size: 17px; }
+.title { font-size: 20px; font-weight: bold; }
+.row { padding: 14px 10px; }
+.sub { font-size: 14px; opacity: 0.7; }
+.np { background: alpha(@theme_selected_bg_color, 0.25); padding: 6px; }
+.big button { min-height: 56px; min-width: 72px; font-size: 22px; }
+"""
+
+
+def ticks_to_min(t):
+    return "%d min" % round((t or 0) / 600000000) if t else ""
+
+
+class Emby:
+    def __init__(self):
+        self.server = self.user_id = self.token = None
+        self.device_id = None
+        self.load()
+
+    def load(self):
+        try:
+            with open(AUTH) as f:
+                a = json.load(f)
+            self.server, self.user_id, self.token = a.get("server"), a.get("user_id"), a.get("token")
+            self.device_id = a.get("device_id")
+        except (OSError, ValueError):
+            pass
+        if not self.device_id:
+            self.device_id = "lumia925-" + uuid.uuid4().hex[:12]
+
+    def save(self):
+        os.makedirs(CONF_DIR, exist_ok=True)
+        fd = os.open(AUTH, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w") as f:
+            json.dump({"server": self.server, "user_id": self.user_id, "token": self.token,
+                       "device_id": self.device_id}, f)
+
+    def logged_in(self):
+        return bool(self.server and self.user_id and self.token)
+
+    def auth_header(self):
+        h = 'MediaBrowser Client="%s", Device="Lumia 925", DeviceId="%s", Version="1.0"' % (APP, self.device_id)
+        if self.token:
+            h += ', Token="%s"' % self.token
+        return h
+
+    def req(self, path, params=None, body=None, timeout=20):
+        url = self.server.rstrip("/") + path
+        if params:
+            url += "?" + urllib.parse.urlencode(params)
+        data = json.dumps(body).encode() if body is not None else None
+        r = urllib.request.Request(url, data=data, method="POST" if data is not None else "GET")
+        r.add_header("X-Emby-Authorization", self.auth_header())
+        r.add_header("Accept", "application/json")
+        if data is not None:
+            r.add_header("Content-Type", "application/json")
+        with urllib.request.urlopen(r, timeout=timeout) as resp:
+            raw = resp.read()
+        return json.loads(raw) if raw else None
+
+    def login(self, server, user, password):
+        if "://" not in server:
+            server = "http://" + server
+        if not urllib.parse.urlparse(server).port and server.count(":") < 2:
+            server = server.rstrip("/") + ":8096"
+        self.server, self.token = server, None
+        r = self.req("/Users/AuthenticateByName", body={"Username": user, "Pw": password})
+        self.token, self.user_id = r["AccessToken"], r["User"]["Id"]
+        self.save()
+
+    def logout(self):
+        try:
+            self.req("/Sessions/Logout", body={})
+        except Exception:
+            pass
+        self.token = None
+        self.save()
+
+    def views(self):
+        return self.req("/Users/%s/Views" % self.user_id).get("Items", [])
+
+    def children(self, parent_id):
+        return self.req("/Users/%s/Items" % self.user_id, {
+            "ParentId": parent_id, "SortBy": "IsFolder,SortName", "SortOrder": "Ascending",
+            "Fields": "RunTimeTicks,ProductionYear,ChildCount,IndexNumber", "Limit": 500}).get("Items", [])
+
+    def video_url(self, item_id):
+        return self.server.rstrip("/") + "/Videos/%s/master.m3u8?" % item_id + urllib.parse.urlencode({
+            "MediaSourceId": item_id, "DeviceId": self.device_id, "PlaySessionId": uuid.uuid4().hex,
+            "VideoCodec": "h264", "AudioCodec": "aac", "Profile": "main", "Level": "31",
+            "MaxWidth": 768, "MaxHeight": 576, "VideoBitrate": 1500000, "AudioBitrate": 128000,
+            "MaxAudioChannels": 2, "SegmentContainer": "ts", "api_key": self.token})
+
+    def audio_url(self, item_id):
+        return self.server.rstrip("/") + "/Audio/%s/universal?" % item_id + urllib.parse.urlencode({
+            "UserId": self.user_id, "DeviceId": self.device_id, "MaxStreamingBitrate": 320000,
+            "Container": "mp3,aac,m4a,flac,ogg,opus,wav", "TranscodingContainer": "mp3",
+            "TranscodingProtocol": "http", "AudioCodec": "mp3", "api_key": self.token})
+
+
+def discover(timeout=2.0):
+    """Emby LAN discovery (UDP 7359). Returns the server address or None."""
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+        s.settimeout(timeout)
+        s.sendto(b"who is EmbyServer?", ("255.255.255.255", 7359))
+        d, _ = s.recvfrom(4096)
+        return json.loads(d).get("Address")
+    except (OSError, ValueError):
+        return None
+
+
+class Player:
+    """mpv as a child process, controlled over its JSON IPC socket."""
+    def __init__(self):
+        self.proc = None
+
+    def play(self, urls, video, title=""):
+        self.stop()
+        try:
+            os.unlink(MPV_SOCK)
+        except FileNotFoundError:
+            pass
+        args = ["mpv", "--input-ipc-server=" + MPV_SOCK, "--title=" + (title or APP)]
+        if not video:
+            args += ["--no-video", "--force-window=no"]
+        self.proc = subprocess.Popen(args + list(urls), stdin=subprocess.DEVNULL,
+                                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+    def running(self):
+        return self.proc is not None and self.proc.poll() is None
+
+    def cmd(self, *command):
+        if not self.running():
+            return None
+        try:
+            s = socket.socket(socket.AF_UNIX)
+            s.settimeout(1)
+            s.connect(MPV_SOCK)
+            s.sendall(json.dumps({"command": list(command)}).encode() + b"\n")
+            reply = s.recv(4096).split(b"\n")[0]
+            s.close()
+            return json.loads(reply).get("data")
+        except (OSError, ValueError):
+            return None
+
+    def stop(self):
+        if self.running():
+            self.cmd("quit")
+            try:
+                self.proc.wait(2)
+            except subprocess.TimeoutExpired:
+                self.proc.kill()
+        self.proc = None
+
+
+class App(Gtk.Window):
+    def __init__(self):
+        super().__init__(title="Emby")
+        self.set_default_size(768, 1100)
+        prov = Gtk.CssProvider()
+        prov.load_from_data(CSS)
+        Gtk.StyleContext.add_provider_for_screen(self.get_screen(), prov,
+                                                 Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+        self.emby, self.player = Emby(), Player()
+        self.stack = []          # [(title, item_id or None)]
+        self.music_titles = []
+
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        self.add(box)
+        top = Gtk.Box(spacing=6)
+        top.get_style_context().add_class("big")
+        self.back = Gtk.Button(label="◀")
+        self.back.connect("clicked", lambda *_: self.go_back())
+        self.title = Gtk.Label(label="Emby", xalign=0)
+        self.title.get_style_context().add_class("title")
+        self.title.set_ellipsize(Pango.EllipsizeMode.END)
+        self.menu = Gtk.Button(label="⏻")
+        self.menu.connect("clicked", lambda *_: self.do_logout())
+        top.pack_start(self.back, False, False, 0)
+        top.pack_start(self.title, True, True, 0)
+        top.pack_end(self.menu, False, False, 0)
+        box.pack_start(top, False, False, 4)
+
+        self.content = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        box.pack_start(self.content, True, True, 0)
+
+        # now playing bar (music)
+        self.np = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        self.np.get_style_context().add_class("np")
+        self.np_label = Gtk.Label(label="", xalign=0)
+        self.np_label.set_ellipsize(Pango.EllipsizeMode.END)
+        self.np_time = Gtk.Label(label="", xalign=0)
+        self.np_time.get_style_context().add_class("sub")
+        btns = Gtk.Box(spacing=6, homogeneous=True)
+        btns.get_style_context().add_class("big")
+        for lbl, cb in (("⏮", lambda *_: self.player.cmd("playlist-prev")),
+                        ("⏯", lambda *_: self.player.cmd("cycle", "pause")),
+                        ("⏭", lambda *_: self.player.cmd("playlist-next")),
+                        ("⏹", lambda *_: self.player.stop())):
+            b = Gtk.Button(label=lbl)
+            b.connect("clicked", cb)
+            btns.pack_start(b, True, True, 0)
+        self.np.pack_start(self.np_label, False, False, 0)
+        self.np.pack_start(self.np_time, False, False, 0)
+        self.np.pack_start(btns, False, False, 4)
+        box.pack_end(self.np, False, False, 0)
+
+        self.connect("destroy", self.quit)
+        self.show_all()
+        self.np.hide()
+        GLib.timeout_add(1000, self.update_np)
+        if self.emby.logged_in():
+            self.show_views()
+        else:
+            self.show_login()
+
+    # ---------- helpers ----------
+    def set_content(self, widget, title, can_back):
+        for c in self.content.get_children():
+            self.content.remove(c)
+        self.content.pack_start(widget, True, True, 0)
+        self.title.set_text(title)
+        self.back.set_sensitive(can_back)
+        self.menu.set_visible(self.emby.logged_in())
+        widget.show_all()
+
+    def busy(self, title):
+        sp = Gtk.Spinner()
+        sp.start()
+        self.set_content(sp, title, bool(self.stack))
+
+    def error(self, msg):
+        lbl = Gtk.Label(label=msg, wrap=True)
+        self.set_content(lbl, "Fel", bool(self.stack))
+
+    def bg(self, work, done, title):
+        """Run work() in a thread, then done(result) in the GTK thread."""
+        self.busy(title)
+        def run():
+            try:
+                r = work()
+                GLib.idle_add(done, r)
+            except Exception as e:
+                GLib.idle_add(self.error, "%s: %s" % (type(e).__name__, e))
+        threading.Thread(target=run, daemon=True).start()
+
+    # ---------- login ----------
+    def show_login(self):
+        self.stack = []
+        g = Gtk.Grid(row_spacing=12, column_spacing=8, margin=20)
+        srv = Gtk.Entry(text=self.emby.server or "", placeholder_text="server:8096")
+        usr = Gtk.Entry(placeholder_text="användarnamn")
+        pw = Gtk.Entry(visibility=False, placeholder_text="lösenord")
+        msg = Gtk.Label(label="", wrap=True)
+        btn = Gtk.Button(label="Logga in")
+        for i, (l, w) in enumerate((("Server", srv), ("Användare", usr), ("Lösenord", pw))):
+            g.attach(Gtk.Label(label=l, xalign=0), 0, i, 1, 1)
+            w.set_hexpand(True)
+            g.attach(w, 1, i, 1, 1)
+        g.attach(btn, 0, 3, 2, 1)
+        g.attach(msg, 0, 4, 2, 1)
+
+        def go(*_):
+            s, u, p = srv.get_text().strip(), usr.get_text().strip(), pw.get_text()
+            msg.set_text("Loggar in…")
+            def run():
+                try:
+                    self.emby.login(s, u, p)
+                    GLib.idle_add(self.show_views)
+                except Exception as e:
+                    GLib.idle_add(msg.set_text, "Inloggningen misslyckades: %s" % e)
+            threading.Thread(target=run, daemon=True).start()
+        btn.connect("clicked", go)
+        pw.connect("activate", go)
+        self.set_content(g, "Logga in på Emby", False)
+        if not srv.get_text():
+            def disc():
+                a = discover()
+                if a:
+                    GLib.idle_add(lambda: srv.get_text() or srv.set_text(a))
+            threading.Thread(target=disc, daemon=True).start()
+
+    def do_logout(self):
+        self.player.stop()
+        self.emby.logout()
+        self.show_login()
+
+    # ---------- browsing ----------
+    def show_views(self):
+        self.stack = []
+        self.bg(self.emby.views, lambda items: self.show_items(items, "Emby"), "Emby")
+
+    def open_folder(self, item):
+        self.stack.append((self.title.get_text(), self.current_parent()))
+        name = item.get("Name", "")
+        self.bg(lambda: self.emby.children(item["Id"]),
+                lambda items: self.show_items(items, name, item["Id"]), name)
+
+    def current_parent(self):
+        return getattr(self, "_parent", None)
+
+    def go_back(self):
+        if not self.stack:
+            return
+        title, pid = self.stack.pop()
+        if pid is None:
+            self.bg(self.emby.views, lambda items: self.show_items(items, "Emby"), "Emby")
+        else:
+            self.bg(lambda: self.emby.children(pid), lambda items: self.show_items(items, title, pid), title)
+
+    def show_items(self, items, title, parent=None):
+        self._parent = parent
+        sw = Gtk.ScrolledWindow()
+        lb = Gtk.ListBox()
+        sw.add(lb)
+        audio = [i for i in items if i.get("Type") == "Audio"]
+        if audio:
+            row = Gtk.ListBoxRow()
+            row.add(Gtk.Label(label="▶  Spela alla (%d)" % len(audio), xalign=0))
+            row.get_style_context().add_class("row")
+            row.item = ("playall", audio)
+            lb.add(row)
+        for it in items:
+            row = Gtk.ListBoxRow()
+            v = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+            name = it.get("Name", "?")
+            if it.get("Type") == "Audio" and it.get("IndexNumber"):
+                name = "%d. %s" % (it["IndexNumber"], name)
+            l1 = Gtk.Label(label=("📁 " if it.get("IsFolder") else "") + name, xalign=0)
+            l1.set_ellipsize(Pango.EllipsizeMode.END)
+            v.pack_start(l1, False, False, 0)
+            sub = " · ".join(x for x in (str(it.get("ProductionYear") or ""), ticks_to_min(it.get("RunTimeTicks")),
+                                         it.get("Type") if it.get("IsFolder") else "") if x)
+            if sub:
+                l2 = Gtk.Label(label=sub, xalign=0)
+                l2.get_style_context().add_class("sub")
+                v.pack_start(l2, False, False, 0)
+            row.add(v)
+            row.get_style_context().add_class("row")
+            row.item = ("item", it)
+            lb.add(row)
+        lb.connect("row-activated", lambda _lb, row: self.activate(row.item, items))
+        if not items:
+            sw = Gtk.Label(label="(tomt)")
+        self.set_content(sw, title, bool(self.stack))
+
+    def activate(self, entry, siblings):
+        kind, it = entry
+        if kind == "playall":
+            self.play_music(it, 0)
+        elif it.get("IsFolder") or it.get("Type") in ("CollectionFolder", "UserView"):
+            self.open_folder(it)
+        elif it.get("Type") == "Audio":
+            audio = [i for i in siblings if i.get("Type") == "Audio"]
+            self.play_music(audio, audio.index(it))
+        elif it.get("Type") in VIDEO_TYPES or it.get("MediaType") == "Video":
+            self.player.play([self.emby.video_url(it["Id"])], True, it.get("Name", ""))
+            self.np.hide()
+
+    # ---------- music ----------
+    def play_music(self, tracks, start):
+        tracks = tracks[start:] + tracks[:start]
+        self.music_titles = [t.get("Name", "?") for t in tracks]
+        self.player.play([self.emby.audio_url(t["Id"]) for t in tracks], False)
+        self.np.show_all()
+
+    def update_np(self):
+        if self.np.get_visible():
+            if not self.player.running():
+                self.np.hide()
+            else:
+                pos = self.player.cmd("get_property", "playlist-pos")
+                t = self.player.cmd("get_property", "time-pos")
+                d = self.player.cmd("get_property", "duration")
+                paused = self.player.cmd("get_property", "pause")
+                if isinstance(pos, int) and 0 <= pos < len(self.music_titles):
+                    self.np_label.set_text(("⏸ " if paused else "♪ ") + self.music_titles[pos])
+                if isinstance(t, (int, float)):
+                    self.np_time.set_text("%d:%02d / %s" % (t // 60, t % 60,
+                                          "%d:%02d" % (d // 60, d % 60) if isinstance(d, (int, float)) else "?"))
+        return True
+
+    def quit(self, *_):
+        self.player.stop()
+        Gtk.main_quit()
+
+
+if __name__ == "__main__":
+    App()
+    Gtk.main()
