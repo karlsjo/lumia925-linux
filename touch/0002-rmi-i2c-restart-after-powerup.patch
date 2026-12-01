@@ -1,6 +1,6 @@
 --- a/drivers/input/rmi4/rmi_i2c.c	2026-12-01 20:12:50.743701685 +0100
-+++ b/drivers/input/rmi4/rmi_i2c.c	2026-12-01 20:12:50.745657770 +0100
-@@ -287,6 +287,32 @@
++++ b/drivers/input/rmi4/rmi_i2c.c	2026-12-01 20:38:05.123708027 +0100
+@@ -287,6 +287,48 @@
  	return 0;
  }
  
@@ -11,20 +11,36 @@
 + */
 +static void rmi_i2c_restart_after_powerup(struct rmi_i2c_xport *rmi_i2c)
 +{
++	/* restart v2: wait for the bootloader's CRC check, reset, verify, retry */
 +	struct rmi_device *rmi_dev = rmi_i2c->xport.rmi_dev;
 +	struct rmi_driver_data *data = dev_get_drvdata(&rmi_dev->dev);
-+	u8 status;
-+	int ret;
++	u8 status, first;
++	int ret, i, resets = 0;
 +
 +	if (!data || !data->f01_container || !rmi_dev->driver || !rmi_dev->driver->reset_handler)
 +		return;
-+	ret = rmi_read(rmi_dev, data->f01_container->fd.data_base_addr, &status);
-+	if (ret || !(status & BIT(6)))
++	ret = rmi_read(rmi_dev, data->f01_container->fd.data_base_addr, &first);
++	if (ret || !(first & BIT(6)))
 +		return;
-+	dev_info(&rmi_i2c->client->dev, "controller in bootloader after power-up (status %#04x), resetting\n",
-+		 status);
-+	rmi_write(rmi_dev, data->f01_container->fd.command_base_addr, 0x01);	/* F01 device reset */
-+	msleep(100);
++	status = first;
++	for (i = 0; i < 40 && (status & BIT(6)); i++) {
++		if ((status & 0x0f) != 6 && !(i % 4)) {	/* not "CRC in progress": (re)send the reset */
++			rmi_write(rmi_dev, data->f01_container->fd.command_base_addr, 0x01);
++			resets++;
++		}
++		msleep(50);
++		if (rmi_read(rmi_dev, data->f01_container->fd.data_base_addr, &status))
++			status = BIT(6);
++	}
++	if (status & BIT(6)) {
++		dev_warn(&rmi_i2c->client->dev,
++			 "controller stuck in bootloader after power-up (status %#04x -> %#04x, %d resets)\n",
++			 first, status, resets);
++		return;
++	}
++	dev_info(&rmi_i2c->client->dev, "controller restarted after power-up (status %#04x -> %#04x, %d resets, %d ms)\n",
++		 first, status, resets, i * 50);
++	msleep(50);
 +	ret = rmi_dev->driver->reset_handler(rmi_dev);
 +	if (ret)
 +		dev_warn(&rmi_i2c->client->dev, "reset handler failed: %d\n", ret);
@@ -33,7 +49,7 @@
  static int rmi_i2c_suspend(struct device *dev)
  {
  	struct i2c_client *client = to_i2c_client(dev);
-@@ -315,6 +341,7 @@
+@@ -315,6 +357,7 @@
  		return ret;
  
  	msleep(rmi_i2c->startup_delay);
