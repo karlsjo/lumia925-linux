@@ -5,6 +5,10 @@
 #                       and keys while the flag file exists
 #   hold HOLD_S s    -> clean power-off (lumia-shutdown poweroff)
 #   SIGUSR2          -> screen off (sent by lumia-autoscreen when the X screensaver timer fires = idle)
+#   A short press that turns the screen off also suspends the phone (s2idle, ~51 mA; Wi-Fi/SSH are
+#   unreachable while suspended); the next press wakes it and turns the screen on. If something else
+#   wakes it (RTC alarm) while the screen is off, it suspends again after RESUSPEND_S. Idle screen-off
+#   (SIGUSR2) does not suspend. touch /etc/lumia-nosuspend to disable suspending.
 # Input device: pmic8xxx-pwrkey (DT node pwrkey@1c under the PM8921). Log: /var/log/lumia-powerkey.log
 import os, select, signal, subprocess, sys, time
 import evdev
@@ -12,7 +16,9 @@ from evdev import ecodes
 
 HOLD_S = 2.0
 SCREEN_OFF_FLAG = "/run/lumia-screen-off"   # read by lumia-touchd
-REBLANK_S = 10.0    # re-activate the blanking while off (video players reset the X screensaver)
+REBLANK_S = 10.0
+SUSPEND_DELAY_S = 1.0  # let the panel sleep and X blank first
+RESUSPEND_S = 5.0    # re-activate the blanking while off (video players reset the X screensaver)
 LEDS = ["/sys/class/leds/lumia:start-key", "/sys/class/leds/lumia:back-search-keys"]
 # lumia-panel.ko: real panel sleep (DCS display off + sleep in) and MDP refresh stop, ~-68 mA.
 # touch /etc/lumia-nopanelsleep to only blank X as before.
@@ -102,6 +108,22 @@ def set_screen(off):
     log("screen " + ("off" if off else "on"))
 
 
+def suspend():
+    """Suspend to RAM (blocks until woken). Returns True if the kernel suspended."""
+    if os.path.exists("/etc/lumia-nosuspend"):
+        return False
+    time.sleep(SUSPEND_DELAY_S)
+    log("suspend")
+    try:
+        with open("/sys/power/state", "w") as f:
+            f.write("mem")
+    except OSError as e:
+        log("suspend failed: %s" % e)
+        return False
+    log("resumed")
+    return True
+
+
 def main():
     dev = None
     for _ in range(30):
@@ -117,6 +139,7 @@ def main():
         set_screen(False)
     pressed_at = None
     next_reblank = None
+    resuspend_at = None
     # SIGUSR2 from lumia-autoscreen: idle -> screen off. Delivered through a wakeup pipe so select() returns.
     rpipe, wpipe = os.pipe()
     os.set_blocking(wpipe, False)
@@ -131,6 +154,8 @@ def main():
             deadlines.append(pressed_at + HOLD_S)
         if next_reblank is not None:
             deadlines.append(next_reblank)
+        if resuspend_at is not None:
+            deadlines.append(resuspend_at)
         timeout = max(0.0, min(deadlines) - now) if deadlines else None
         r, _, _ = select.select([dev.fd, rpipe], [], [], timeout)
         now = time.monotonic()
@@ -156,12 +181,21 @@ def main():
                         off = not os.path.exists(SCREEN_OFF_FLAG)
                         set_screen(off)
                         next_reblank = now + REBLANK_S if off else None
+                        resuspend_at = None
+                        if off and suspend():
+                            # woken: a power key press arrives as an event and turns the screen on;
+                            # anything else (RTC) leaves it off -> suspend again in RESUSPEND_S
+                            resuspend_at = time.monotonic() + RESUSPEND_S
         if pressed_at is not None and now - pressed_at >= HOLD_S:
             log("power key held -> power off")
             leds(True)  # visible feedback until the power goes
             subprocess.run(["/usr/local/sbin/lumia-shutdown", "poweroff"])
             pressed_at = None
             time.sleep(60)
+        if resuspend_at is not None and now >= resuspend_at:
+            resuspend_at = None
+            if os.path.exists(SCREEN_OFF_FLAG) and pressed_at is None and suspend():
+                resuspend_at = time.monotonic() + RESUSPEND_S
         if next_reblank is not None and now >= next_reblank:
             if os.path.exists(SCREEN_OFF_FLAG):
                 xset("s", "activate")
