@@ -1,0 +1,142 @@
+--- a/arch/arm/mach-qcom/platsmp.c	2026-12-01 19:10:03.641561436 +0100
++++ b/arch/arm/mach-qcom/platsmp.c	2026-12-01 19:16:45.795436989 +0100
+@@ -12,6 +12,12 @@
+ #include <linux/device.h>
+ #include <linux/of.h>
+ #include <linux/of_address.h>
++#include <linux/of_platform.h>
++#include <linux/platform_device.h>
++#include <linux/cpu_pm.h>
++#include <linux/firmware/qcom/qcom_scm.h>
++#include <asm/suspend.h>
++#include <soc/qcom/spm.h>
+ #include <linux/smp.h>
+ #include <linux/io.h>
+ #include <linux/firmware/qcom/qcom_scm.h>
+@@ -418,6 +424,46 @@
+ #define PARK_CPU_ID		0x0
+ #define PARK_ENTRY		0x8
+ 
++/*
++ * Hotplug for the parking-protocol CPUs (Lumia sleep plan, milestone 1). The parked core can only be
++ * started once through the UEFI mailbox. Afterwards an offlined core sits in SPM power collapse
++ * (same SAW setup and TrustZone call as cpuidle's "spc" state) and is woken by an IPI; returning
++ * from cpu_die() lets arch_cpu_idle_dead() restart it through secondary_start_kernel.
++ */
++static DEFINE_PER_CPU(struct spm_driver_data *, lumia_park_spm);
++static DEFINE_PER_CPU(bool, lumia_park_started);
++static DEFINE_PER_CPU(int, lumia_park_wake);
++static bool lumia_park_warm_boot_ok;
++static void __iomem *lumia_park_gicd;	/* GIC distributor */
++
++static struct spm_driver_data *lumia_park_find_spm(unsigned int cpu)
++{
++	struct device_node *cn, *sn;
++	struct platform_device *pdev;
++	struct spm_driver_data *drv = NULL;
++
++	cn = of_get_cpu_node(cpu, NULL);
++	if (!cn)
++		return NULL;
++	sn = of_parse_phandle(cn, "qcom,saw", 0);
++	of_node_put(cn);
++	if (!sn)
++		return NULL;
++	pdev = of_find_device_by_node(sn);
++	of_node_put(sn);
++	if (pdev) {
++		drv = platform_get_drvdata(pdev);
++		put_device(&pdev->dev);
++	}
++	return drv;
++}
++
++static int lumia_park_collapse(unsigned long unused)
++{
++	qcom_scm_cpu_power_down(QCOM_SCM_CPU_PWR_DOWN_L2_ON);
++	return -1;	/* only reached if an interrupt was pending */
++}
++
+ static int lumia_park_boot_secondary(unsigned int cpu, struct task_struct *idle)
+ {
+ 	struct device_node *np;
+@@ -425,6 +471,27 @@
+ 	u32 addr;
+ 	int ret;
+ 
++	if (per_cpu(lumia_park_started, cpu)) {
++		/* offlined before: it waits in power collapse for this flag */
++		WRITE_ONCE(per_cpu(lumia_park_wake, cpu), 1);
++		dsb(ishst);
++		arch_send_wakeup_ipi_mask(cpumask_of(cpu));
++		return 0;
++	}
++
++	/* process context: cache what cpu_die() needs and register the TrustZone warm-boot entry */
++	per_cpu(lumia_park_spm, cpu) = lumia_park_find_spm(cpu);
++	if (!lumia_park_gicd) {
++		np = of_find_compatible_node(NULL, NULL, "qcom,msm-qgic2");
++		if (np) {
++			lumia_park_gicd = of_iomap(np, 0);
++			of_node_put(np);
++		}
++	}
++	if (per_cpu(lumia_park_spm, cpu) && qcom_scm_is_available() &&
++	    !qcom_scm_set_warm_boot_addr(cpu_resume_arm))
++		lumia_park_warm_boot_ok = true;
++
+ 	np = of_get_cpu_node(cpu, NULL);
+ 	if (!np)
+ 		return -ENODEV;
+@@ -446,24 +513,45 @@
+ 	arch_send_wakeup_ipi_mask(cpumask_of(cpu));
+ 
+ 	iounmap(mbox);
++	per_cpu(lumia_park_started, cpu) = true;
+ 	return 0;
+ }
+ 
+ #ifdef CONFIG_HOTPLUG_CPU
+-/*
+- * An offlined core would sit in qcom_cpu_die(), not in the mailbox loop, and could not come back.
+- * Refuse offlining (cpu_can_disable = false would also hide the sysfs "online" file).
+- */
++/* Offlining needs the SAW and the warm-boot entry; without them the core could not come back. */
+ static int lumia_park_cpu_disable(unsigned int cpu)
+ {
+-	return -EPERM;
++	if (!per_cpu(lumia_park_spm, cpu) || !lumia_park_warm_boot_ok || !lumia_park_gicd)
++		return -EPERM;
++	WRITE_ONCE(per_cpu(lumia_park_wake, cpu), 0);
++	return 0;
++}
++
++static void lumia_park_cpu_die(unsigned int cpu)
++{
++	struct spm_driver_data *drv = per_cpu(lumia_park_spm, cpu);
++
++	/* ipi_teardown() masked our IPIs: let the wake-up IPI (SGI 0) through again so a pending one
++	 * wakes the SPM (CPU interrupts stay disabled; it is handled after the restart) */
++	writel_relaxed(BIT(0), lumia_park_gicd + 0x100);	/* GICD_ISENABLER0, banked */
++	dsb(sy);
++
++	while (!READ_ONCE(per_cpu(lumia_park_wake, cpu))) {
++		cpu_pm_enter();
++		spm_set_low_power_mode(drv, PM_SLEEP_MODE_SPC);
++		cpu_suspend(0, lumia_park_collapse);
++		spm_set_low_power_mode(drv, PM_SLEEP_MODE_STBY);
++		cpu_pm_exit();
++	}
++	WRITE_ONCE(per_cpu(lumia_park_wake, cpu), 0);
++	/* return: arch_cpu_idle_dead() restarts this CPU via secondary_start_kernel */
+ }
+ #endif
+ 
+ static const struct smp_operations lumia_park_smp_ops __initconst = {
+ 	.smp_boot_secondary	= lumia_park_boot_secondary,
+ #ifdef CONFIG_HOTPLUG_CPU
+-	.cpu_die		= qcom_cpu_die,
++	.cpu_die		= lumia_park_cpu_die,
+ 	.cpu_disable		= lumia_park_cpu_disable,
+ #endif
+ };
