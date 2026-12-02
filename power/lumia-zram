@@ -1,0 +1,23 @@
+#!/bin/sh
+# Lumia 925: compressed swap in RAM (zram). 856 MB RAM and no swap made the phone thrash to a standstill
+# when Firefox grew to ~470 MB (2026-12-02: 25 MB available, 55 % iowait, SSH unreachable, forced reboot).
+# zram keeps rarely used pages compressed in RAM instead (typically 2-3x), like Android does.
+# Started from /etc/local.d/start.sh. touch /etc/lumia-nozram to disable. Usage: lumia-zram [stop]
+SIZE=${ZRAM_SIZE:-448M}
+ALG=lz4
+[ -e /etc/lumia-nozram ] && exit 0
+Z=/sys/block/zram0
+if [ "$1" = stop ]; then
+    swapoff /dev/zram0 2>/dev/null
+    echo 1 > $Z/reset
+    exit 0
+fi
+grep -q '^/dev/zram0 ' /proc/swaps && exit 0
+[ -d $Z ] || modprobe zram num_devices=1 2>/dev/null
+echo 1 > $Z/reset 2>/dev/null
+echo $ALG > $Z/comp_algorithm 2>/dev/null || echo "lumia-zram: $ALG not available, using default"
+echo $SIZE > $Z/disksize || exit 1
+mkswap /dev/zram0 > /dev/null && swapon -p 100 /dev/zram0 || exit 1
+# zram tuning (as on Android): swap readily, no read-ahead clustering (each page is decompressed alone)
+sysctl -q -w vm.swappiness=100 vm.page-cluster=0
+echo "lumia-zram: $SIZE $(cat $Z/comp_algorithm | sed 's/.*\[\(.*\)\].*/\1/') swap on /dev/zram0"
