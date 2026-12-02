@@ -25,6 +25,12 @@ menu separator, .menu separator {
 }
 /* the Xfce applications menu (garcon) ignores /Gtk/IconSizes and draws 16 px icons: scale them up and
  * reserve the extra space with margins (transform does not change the layout size) */
+/* Info bars don't wrap their text: Thunar's root warning ("Warning: you are using the root account. You may
+ * harm your system.") made its window at least 836 px wide, so it could not be maximized on the 768 px
+ * screen (close button off screen). Smaller info bar text lets it fit. */
+infobar label {
+    font-size: 0.8em;
+}
 menu menuitem image, .menu menuitem image {
     -gtk-icon-transform: scale(2);
     margin: 0 14px 0 8px;

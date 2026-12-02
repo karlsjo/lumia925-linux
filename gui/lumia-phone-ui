@@ -44,8 +44,16 @@ xfconf-query -c xfce4-panel -p /panels/panel-1/plugin-ids \
     -t int -s 2 -t int -s 3 -t int -s 6 -t int -s 8 -t int -s 10
 x xfce4-panel /panels/panel-1/size uint 64      # 44 until 2026-12-02 (too small for a finger)
 x xfce4-panel /panels/panel-1/icon-size uint 0
-# tasklist keeps its labels: with show-labels=false it showed no buttons at all here
-xfconf-query -c xfce4-panel -p /plugins/plugin-2/show-labels -r 2>/dev/null
+# 2026-12-02: icon-only tasklist (one 64 px square per window; with labels several windows shared ~100 px
+# and the icons were too small to tap - show-labels=false works now with the 64 px panel) and an icon-only
+# applications menu button (frees ~140 px for the tasklist)
+x xfce4-panel /plugins/plugin-2/show-labels bool false
+x xfce4-panel /plugins/plugin-2/flat-buttons bool true
+x xfce4-panel /plugins/plugin-2/show-handle bool false
+x xfce4-panel /plugins/plugin-1/show-button-title bool false
+# Thunar: no status bar, narrower side pane (more room on 768 px)
+x thunar /last-statusbar-visible bool false
+x thunar /last-separator-position int 150
 # clock: time only
 x xfce4-panel /plugins/plugin-8/digital-layout uint 3
 x xfce4-panel /plugins/plugin-8/digital-time-format string "%H:%M"
