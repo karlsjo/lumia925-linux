@@ -1,0 +1,255 @@
+#!/usr/bin/env python3
+# Lumia 925: full screen "recent apps" switcher (2026-12-02). The panel tasklist only fits a few 64 px icons
+# and identical icons (two terminals) can't be told apart; this lists every open window as a finger sized
+# row (icon, program, window title) - tap a row to switch to it, tap x to close it.
+# Loading GTK + Wnck takes ~4.5 s on the 925, so the first start stays resident with the window hidden
+# (autostarted with --daemon at login); "lumia-switcher" (panel launcher) then only sends SIGUSR1 to show it,
+# and again to hide it (toggle).
+import os, sys, signal
+
+PIDFILE = "/run/user/%d/lumia-switcher.pid" % os.getuid() if os.path.isdir("/run/user/%d" % os.getuid()) \
+    else "/tmp/lumia-switcher-%d.pid" % os.getuid()
+ICON = 64
+ROW = 112
+
+CSS = b"""
+#switcher { background-color: #1e1e1e; }
+#switcher label { color: #f0f0f0; }
+#switcher .head { font-size: 1.3em; font-weight: bold; padding: 18px 20px; }
+#switcher .app { font-weight: bold; }
+#switcher .title { color: #b8b8b8; font-size: 0.85em; }
+#switcher .empty { color: #909090; padding: 40px; }
+#switcher button.row { background: #2c2c2c; border: none; border-radius: 0; padding: 0 16px;
+                       margin: 0 0 2px 0; min-height: 112px; }
+#switcher button.row.current { background: #283d5a; }
+#switcher button.row:active { background: #3584e4; }
+#switcher button.close { background: #2c2c2c; border: none; border-radius: 0; min-width: 112px;
+                         margin: 0 0 2px 0; color: #f0f0f0; font-size: 1.6em; }
+#switcher button.close:active { background: #e01b24; }
+#switcher button.bottom { background: #2c2c2c; border: none; border-radius: 0; min-height: 96px;
+                          color: #f0f0f0; font-weight: bold; }
+#switcher button.bottom:active { background: #3584e4; }
+#switcher button.closeall:active { background: #e01b24; }
+"""
+
+
+def signal_resident():
+    """if the resident switcher runs, tell it to show/hide and return True"""
+    try:
+        pid = int(open(PIDFILE).read())
+        if pid != os.getpid() and b"lumia-switcher" in open("/proc/%d/cmdline" % pid, "rb").read():
+            os.kill(pid, signal.SIGUSR1)
+            return True
+    except (OSError, ValueError):
+        pass
+    return False
+
+
+if signal_resident():           # before the slow imports
+    sys.exit(0)
+import gi
+gi.require_version("Gtk", "3.0")
+gi.require_version("Wnck", "3.0")
+gi.require_version("GdkX11", "3.0")
+from gi.repository import Gtk, Gdk, GdkX11, Wnck, GLib, Pango
+
+
+class Switcher(Gtk.Window):
+    def __init__(self):
+        super().__init__(title="Öppna program")
+        self.set_name("switcher")
+        self.set_decorated(False)
+        self.set_skip_taskbar_hint(True)
+        self.set_keep_above(True)
+        self.connect("delete-event", lambda *a: self.dismiss() or True)
+        self.connect("key-press-event", lambda w, e: e.keyval == Gdk.KEY_Escape and self.dismiss())
+        self.connect("focus-out-event", self.on_focus_out)
+        prov = Gtk.CssProvider()
+        prov.load_from_data(CSS)
+        Gtk.StyleContext.add_provider_for_screen(Gdk.Screen.get_default(), prov,
+                                                 Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+        Wnck.set_default_icon_size(ICON)
+        self.screen = Wnck.Screen.get_default()
+        self.screen.force_update()
+        self.active = self.screen.get_active_window()
+
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        self.add(box)
+        self.head = Gtk.Label(xalign=0)
+        self.head.get_style_context().add_class("head")
+        box.pack_start(self.head, False, False, 0)
+        sw = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER)
+        sw.set_kinetic_scrolling(True)
+        box.pack_start(sw, True, True, 0)
+        self.list = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        sw.add(self.list)
+        bottom = Gtk.Box(homogeneous=True, spacing=2)
+        self.closeall = Gtk.Button(label="Stäng alla")
+        self.closeall.get_style_context().add_class("bottom")
+        self.closeall.get_style_context().add_class("closeall")
+        self.closeall.connect("clicked", self.close_all)
+        back = Gtk.Button(label="Tillbaka")
+        back.get_style_context().add_class("bottom")
+        back.connect("clicked", lambda b: self.dismiss())
+        bottom.pack_start(self.closeall, True, True, 0)
+        bottom.pack_start(back, True, True, 0)
+        box.pack_end(bottom, False, False, 0)
+
+        self.screen.connect("window-closed", lambda s, w: self.get_visible() and GLib.idle_add(self.refresh))
+        self.screen.connect("window-opened", lambda s, w: self.get_visible() and GLib.idle_add(self.refresh))
+        box.show_all()
+        self.shown = 0
+
+    def toggle(self):
+        if self.get_visible():
+            self.dismiss()
+        else:
+            self.present_list()
+        return True
+
+    def present_list(self):
+        self.screen.force_update()
+        self.active = self.screen.get_active_window()
+        self.refresh()
+        self.fullscreen()
+        self.show()
+        self.shown = GLib.get_monotonic_time()
+        self.present_with_time(GdkX11.x11_get_server_time(self.get_window()))
+
+    def dismiss(self):
+        self.hide()
+        for c in self.list.get_children():      # drop the rows (and their icon pixbufs) while hidden
+            c.destroy()
+        return False
+
+    def windows(self):
+        me = os.getpid()
+        out = []
+        for w in reversed(self.screen.get_windows_stacked()):     # most recently used first
+            if w.is_skip_tasklist() or w.get_pid() == me:
+                continue
+            if w.get_window_type() not in (Wnck.WindowType.NORMAL, Wnck.WindowType.DIALOG,
+                                           Wnck.WindowType.UTILITY):
+                continue
+            out.append(w)
+        return out
+
+    def refresh(self):
+        for c in self.list.get_children():
+            c.destroy()
+        wins = self.windows()
+        self.head.set_text("Öppna program (%d)" % len(wins))
+        self.closeall.set_sensitive(bool(wins))
+        if not wins:
+            l = Gtk.Label(label="Inga öppna program")
+            l.get_style_context().add_class("empty")
+            self.list.pack_start(l, False, False, 0)
+        for w in wins:
+            self.list.pack_start(self.row(w), False, False, 0)
+        self.list.show_all()
+        return False
+
+    def row(self, w):
+        hb = Gtk.Box()
+        b = Gtk.Button()
+        b.get_style_context().add_class("row")
+        if w == self.active:
+            b.get_style_context().add_class("current")
+        inner = Gtk.Box(spacing=18)
+        pb = w.get_icon()
+        if pb and pb.get_width() != ICON:
+            pb = pb.scale_simple(ICON, ICON, 2)   # GdkPixbuf.InterpType.BILINEAR
+        img = Gtk.Image.new_from_pixbuf(pb) if pb else Gtk.Image.new_from_icon_name(
+            "application-x-executable", Gtk.IconSize.DIALOG)
+        inner.pack_start(img, False, False, 0)
+        tb = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, valign=Gtk.Align.CENTER)
+        app = w.get_class_group_name() or (w.get_application().get_name() if w.get_application() else "")
+        title = w.get_name() or ""
+        if w.is_minimized():
+            title = "(minimerat) " + title
+        la = Gtk.Label(label=app or title, xalign=0, ellipsize=Pango.EllipsizeMode.END)
+        la.get_style_context().add_class("app")
+        lt = Gtk.Label(label=title, xalign=0, ellipsize=Pango.EllipsizeMode.END)
+        lt.get_style_context().add_class("title")
+        tb.pack_start(la, False, False, 0)
+        if app and title != app:
+            tb.pack_start(lt, False, False, 0)
+        inner.pack_start(tb, True, True, 0)
+        b.add(inner)
+        b.connect("clicked", lambda _b: self.switch_to(w))
+        x = Gtk.Button(label="✕")
+        x.get_style_context().add_class("close")
+        x.connect("clicked", lambda _b: self.close_win(w, hb))
+        hb.pack_start(b, True, True, 0)
+        hb.pack_start(x, False, False, 0)
+        return hb
+
+    def ts(self):
+        return GdkX11.x11_get_server_time(self.get_window())
+
+    def switch_to(self, w):
+        t = self.ts()
+        ws = w.get_workspace()
+        if ws and ws != self.screen.get_active_workspace():
+            ws.activate(t)
+        self.dismiss()
+        w.activate(t)
+
+    def close_win(self, w, row):
+        row.set_sensitive(False)            # greyed until the program is gone (it may ask to save first)
+        w.close(self.ts())
+        # a program that asks "save changes?" opens a dialog: get out of the way so it can be answered
+        GLib.timeout_add(700, self.check_dialog, w)
+
+    def check_dialog(self, w):
+        if self.get_visible() and w in self.screen.get_windows():
+            self.dismiss()
+            w.activate(GdkX11.x11_get_server_time(Gdk.get_default_root_window()))
+        return False
+
+    def close_all(self, _b):
+        t = self.ts()
+        for w in self.windows():
+            w.close(t)
+        GLib.timeout_add(1200, self.after_close_all)
+
+    def after_close_all(self):
+        rest = self.windows()
+        if rest:                          # someone asks to save: show it
+            self.dismiss()
+            rest[0].activate(GdkX11.x11_get_server_time(Gdk.get_default_root_window()))
+        return False
+
+    def on_focus_out(self, *a):
+        # another window took over (e.g. a program came to the front): close, but not in the first second
+        if GLib.get_monotonic_time() - self.shown > 1000000:
+            GLib.timeout_add(300, self.lost_focus)
+        return False
+
+    def lost_focus(self):
+        if self.get_visible() and not self.is_active():
+            self.dismiss()
+        return False
+
+
+def main():
+    try:
+        with open(PIDFILE, "w") as f:
+            f.write(str(os.getpid()))
+    except OSError:
+        pass
+    GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGTERM, lambda *a: Gtk.main_quit() or False)
+    sw = Switcher()
+    GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGUSR1, sw.toggle)
+    if "--daemon" not in sys.argv:
+        sw.present_list()
+    Gtk.main()
+    try:
+        if int(open(PIDFILE).read()) == os.getpid():
+            os.unlink(PIDFILE)
+    except (OSError, ValueError):
+        pass
+
+
+if __name__ == "__main__":
+    main()

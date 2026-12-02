@@ -29,8 +29,10 @@ x xsettings /Gtk/IconSizes string "gtk-menu=32,32"
 # One panel at the top. The default bottom dock (panel 2) sits under the docked on-screen keyboard:
 # Onboard shrinks the work area for windows, but panels keep their position. Its launchers
 # (terminal, file manager, browser, app finder) move to the top panel; the workspace pager goes.
-#   1 applications menu, 13-16 launchers, 2 tasklist, 3 expanding separator, 6 systray,
-#   8 clock, 10 actions (log out / shut down)
+#   1 applications menu, 13-14 launchers (terminal, files), 16 app switcher, 2 tasklist,
+#   3 expanding separator, 6 systray, 8 clock, 10 actions (log out / shut down)
+# 2026-12-02: launcher 15 (browser) dropped and 16 (app finder) turned into the lumia-switcher button -
+# both are in the applications menu; the tasklist gets the room
 # (not "-p /panels -rR": that also wipes everything under /panels/panel-1)
 xfconf-query -c xfce4-panel -p /panels -t int -s 1 -a
 xfconf-query -c xfce4-panel -p /panels/panel-2 -rR 2>/dev/null
@@ -40,8 +42,24 @@ x xfce4-panel /panels/panel-1/position-locked bool true
 x xfce4-panel /panels/dark-mode bool true
 xfconf-query -c xfce4-panel -p /panels/panel-1/plugin-ids -rR
 xfconf-query -c xfce4-panel -p /panels/panel-1/plugin-ids \
-    -n -t int -s 1 -t int -s 13 -t int -s 14 -t int -s 15 -t int -s 16 \
+    -n -t int -s 1 -t int -s 13 -t int -s 14 -t int -s 16 \
     -t int -s 2 -t int -s 3 -t int -s 6 -t int -s 8 -t int -s 10
+# app switcher: launcher 16 + resident process (GTK/Wnck take ~4.5 s to load, so it is started at login)
+SW='[Desktop Entry]
+Type=Application
+Name=Öppna program
+Comment=Byt mellan och stäng öppna program
+Exec=/usr/local/bin/lumia-switcher
+Icon=view-app-grid-symbolic
+Terminal=false
+StartupNotify=false'
+mkdir -p ~/.config/xfce4/panel/launcher-16 ~/.config/autostart
+rm -f ~/.config/xfce4/panel/launcher-16/*.desktop
+printf '%s\n' "$SW" > ~/.config/xfce4/panel/launcher-16/17959563199.desktop
+xfconf-query -c xfce4-panel -p /plugins/plugin-16/items -rR 2>/dev/null
+xfconf-query -c xfce4-panel -p /plugins/plugin-16/items -n -a -t string -s 17959563199.desktop
+printf '%s\n' '[Desktop Entry]' 'Type=Application' 'Name=Lumia app switcher (resident)' \
+    'Exec=/usr/local/bin/lumia-switcher --daemon' 'NoDisplay=true' > ~/.config/autostart/lumia-switcher.desktop
 x xfce4-panel /panels/panel-1/size uint 64      # 44 until 2026-12-02 (too small for a finger)
 x xfce4-panel /panels/panel-1/icon-size uint 0
 # 2026-12-02: icon-only tasklist (one 64 px square per window; with labels several windows shared ~100 px
