@@ -1,0 +1,41 @@
+#!/bin/sh
+# /usr/local/bin/firefox - start guard for Firefox on the Lumia 925.
+# Firefox needs several seconds to start on this phone; a second tap during
+# that time started a second instance, which found the profile locked and showed
+# "Firefox is already running, but is not responding".
+# - Firefox not running            -> start it.
+# - started less than GRACE s ago  -> ignore the extra launch (still starting).
+# - running longer                 -> pass on (Firefox opens a new window in
+#                                     the running instance via X11 remote).
+FF=/usr/lib/firefox/firefox
+GRACE=60
+STAMP=/tmp/lumia-firefox.stamp
+LOCK=/tmp/lumia-firefox.lock
+
+running() {
+	for c in /proc/[0-9]*/cmdline; do
+		# argv0 must be exactly $FF and no -contentproc (main process only)
+		a=$(tr '\0' '\n' < "$c" 2>/dev/null) || continue
+		[ "${a%%
+*}" = "$FF" ] || continue
+		case "$a" in *-contentproc*) continue ;; esac
+		return 0
+	done
+	return 1
+}
+
+exec 9>"$LOCK"
+flock 9
+
+now=$(date +%s)
+if running; then
+	last=$(cat "$STAMP" 2>/dev/null || echo 0)
+	if [ $((now - last)) -lt $GRACE ]; then
+		logger -t lumia-firefox "ignored duplicate launch ($((now - last)) s after start)" 2>/dev/null
+		exit 0
+	fi
+else
+	echo "$now" > "$STAMP"
+fi
+flock -u 9
+exec "$FF" "$@"
