@@ -14,7 +14,10 @@ x() { xfconf-query -c "$1" -p "$2" -n -t "$3" -s "$4" 2>/dev/null || xfconf-quer
 x xsettings /Xft/DPI int 168
 x xsettings /Gtk/CursorThemeSize int 40
 # title bar buttons large enough for a finger
-x xfwm4 /general/theme string Default-xhdpi
+# Lumia-Flat xfwm4 theme (gui/make-xfwm4-theme.py, 2026-12-02): 64 px title bar, 80 px buttons; no shade
+# button (rolled windows up by accident). Was Default-xhdpi (43 px buttons).
+x xfwm4 /general/theme string Lumia-Flat
+x xfwm4 /general/button_layout string "O|HMC"
 x xfwm4 /general/title_font string "Sans Bold 9"
 # desktop icons
 x xfce4-desktop /desktop-icons/icon-size int 64
