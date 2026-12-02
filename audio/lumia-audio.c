@@ -2,6 +2,9 @@
 /*
  * lumia-audio: Nokia Lumia 925 (MSM8960 + WCD9310 "Tabla" 2.0) speaker + headphone playback.
  *
+ * v6 (2026-12-02): STEREO: right channel via MSM port 18 / BAM pipe 25 -> channel 139 -> Tabla RX port 11 ->
+ * RX2 -> HPHR; ALSA buffer is interleaved, each period is split into per-pipe staging slots QUEUE_AHEAD
+ * periods ahead; speaker gets L+R (RX3 MIX1 INP1 + INP2).
  * v5 (2026-12-02): headphones: RX1/RX2 interpolators (same mono signal) -> charge pump -> HPHL/HPHR.
  * ALSA enum "Output" (Speaker/Headphones) selects the analog path, switched live while playing; set by
  * /usr/local/bin/lumia-jackd from the jack switch (PM8921 GPIO 38, 0 = plugged).
@@ -17,7 +20,7 @@
  *
  * Out-of-tree bring-up module: binds to the Tabla SLIMbus devices (217:60:1:0 codec/PGD, 217:60:0:0
  * interface), finds the MSM PGD (217:1:5:0), and registers a platform device + ASoC card "Lumia925".
- * Playback: 48 kHz, S16_LE, mono (the speaker is mono; use plughw/default for stereo sources).
+ * Playback: 48 kHz, S16_LE, stereo since v6 (use plughw/default for mono or other rates).
  * DMA progress is polled with an hrtimer (no BAM IRQ wired up yet).
  *
  * Codec sequences follow the downstream Code Aurora wcd9310.c / wcd9xxx-core.c (TABLA 2.0 branches) and
@@ -66,8 +69,17 @@
 #define APPS_PORT		17	/* MSM PGD port owned by the apps EE (PGD_OWN_EE1 = ports 17..22) */
 #define SLIM_CH			138	/* data channel (downstream: Tabla RX port + 128) */
 #define TABLA_RX_PORT		10	/* Tabla slave RX port 10 = "SLIM RX1" */
+/* v6 stereo: right channel on a second path: MSM port 18 -> channel 139 -> Tabla RX port 11 ("SLIM RX2") */
+#define APPS_PORT_R		18
+#define SLIM_CH_R		139
+#define TABLA_RX_PORT_R		11
 #define DESC_FIFO_SZ		0x200	/* 64 BAM descriptors */
 #define MAX_PERIODS		32
+/* Each BAM pipe reads one contiguous mono buffer, ALSA/dmix want interleaved stereo: a period is split into
+ * per-channel staging slots just before it is queued, QUEUE_AHEAD periods ahead of the hardware. */
+#define QUEUE_AHEAD		3
+#define STG_SLOTS		4
+#define STG_SLOT_SZ		0x4000	/* max mono bytes per period (period_bytes_max / 2) */
 
 #define TABLA_REG(r)		(0x800 + (r))
 
@@ -96,10 +108,10 @@ static const struct tseq tabla_init[] = {
 	SU(0x3b0, 0x3c, 0x14), SW(0x3ae, 0xaa), SW(0x3af, 0xaa), SW(0x100, 0x1c),
 	/* speaker routing (mixer state, harmless while powered down):
 	 * RX3 MIX1 INP1 = RX1, RX4 DSM MUX = DSM_INV (inverted RX3 -> LINEOUT3), RX3/RX4 at 48 kHz */
-	SU(0x386, 0x0f, 0x05), SU(0x2cd, 0x10, 0x10), SU(0x2c4, 0xe0, 0x60), SU(0x2cc, 0xe0, 0x60),
-	/* headphone routing (v5): RX1 MIX1 INP1 = RX1 and RX2 MIX1 INP1 = RX1 (same mono signal to both
-	 * ears), RX1/RX2 at 48 kHz */
-	SU(0x380, 0x0f, 0x05), SU(0x383, 0x0f, 0x05), SU(0x2b4, 0xe0, 0x60), SU(0x2bc, 0xe0, 0x60),
+	SU(0x386, 0xff, 0x65), SU(0x2cd, 0x10, 0x10), SU(0x2c4, 0xe0, 0x60), SU(0x2cc, 0xe0, 0x60),
+	/* headphone routing: RX1 MIX1 INP1 = SLIM RX1 (left), RX2 MIX1 INP1 = SLIM RX2 (right) (v6 stereo; v5 fed
+	 * RX1 to both), RX1/RX2 at 48 kHz. Speaker (above, v6): RX3 MIX1 INP1 = RX1 + INP2 = RX2 = L+R mono. */
+	SU(0x380, 0x0f, 0x05), SU(0x383, 0x0f, 0x06), SU(0x2b4, 0xe0, 0x60), SU(0x2bc, 0xe0, 0x60),
 };
 
 /* The codec power-up is split in two (2026-11-30): the Tabla SLIMbus RX port only stays alive (interface
@@ -175,13 +187,17 @@ struct lumia_audio {
 	struct regmap *pmic;
 	void __iomem *slim;
 	void __iomem *bam;
-	int pipe;
+	int pipe, pipe_r;
 	struct mutex io_lock;
 
 	/* stream state */
 	struct snd_pcm_substream *substream;
-	void *desc_virt;
-	dma_addr_t desc_phys;
+	void *desc_virt, *desc_virt_r;
+	dma_addr_t desc_phys, desc_phys_r;
+	void *stg_virt;			/* STG_SLOTS left slots, then STG_SLOTS right slots */
+	dma_addr_t stg_phys;
+	u32 wofs_r;
+	unsigned int queued;		/* periods queued since start (staging slot = queued % STG_SLOTS) */
 	struct hrtimer timer;
 	ktime_t poll;
 	spinlock_t lock;
@@ -290,7 +306,7 @@ static int tabla_port_irq_ack(struct lumia_audio *la)
 			if (!(st & BIT(j)))
 				continue;
 			src = slim_readb(la->tabla_intf, TABLA_REG(0x60 + i * 8 + j));
-			if (i * 8 + j == TABLA_RX_PORT && src > 0)
+			if ((i * 8 + j == TABLA_RX_PORT || i * 8 + j == TABLA_RX_PORT_R) && src > 0)
 				rx |= src;
 		}
 		slim_writeb(la->tabla_intf, TABLA_REG(0x38 + i), 0xff);
@@ -309,15 +325,21 @@ static int slim_chan_try(struct lumia_audio *la)
 	for (i = 0; i < 3; i++)
 		slim_writeb(la->tabla_intf, TABLA_REG(0x30 + i), 0xff);	/* PORT_INT_EN */
 	tabla_port_irq_ack(la);
-	ret = slim_writeb(la->tabla_intf, TABLA_REG(0x180 + 4 * TABLA_RX_PORT),
-			  1 << (TABLA_RX_PORT - 10));
+	/* RX ports 10 + 11 as one multichannel group (downstream wcd9xxx_cfg_slim_sch_rx: cumulative mask) */
+	ret = slim_writeb(la->tabla_intf, TABLA_REG(0x180 + 4 * TABLA_RX_PORT), 0x01);
 	ret = ret ?: slim_writeb(la->tabla_intf, TABLA_REG(0x040 + TABLA_RX_PORT), (2 << 1) | 1);
+	ret = ret ?: slim_writeb(la->tabla_intf, TABLA_REG(0x180 + 4 * TABLA_RX_PORT_R), 0x03);
+	ret = ret ?: slim_writeb(la->tabla_intf, TABLA_REG(0x040 + TABLA_RX_PORT_R), (2 << 1) | 1);
 	if (ret)
 		return ret;
 
 	w[0] = APPS_PORT; w[1] = SLIM_CH;
 	ret = slim_msg(la, SLIM_MSG_MC_CONNECT_SOURCE, false, la->msm_pgd->laddr, w, 2);
+	w[0] = APPS_PORT_R; w[1] = SLIM_CH_R;
+	ret = ret ?: slim_msg(la, SLIM_MSG_MC_CONNECT_SOURCE, false, la->msm_pgd->laddr, w, 2);
 	w[0] = TABLA_RX_PORT; w[1] = SLIM_CH;
+	ret = ret ?: slim_msg(la, SLIM_MSG_MC_CONNECT_SINK, false, la->tabla->laddr, w, 2);
+	w[0] = TABLA_RX_PORT_R; w[1] = SLIM_CH_R;
 	ret = ret ?: slim_msg(la, SLIM_MSG_MC_CONNECT_SINK, false, la->tabla->laddr, w, 2);
 	ret = ret ?: slim_msg(la, SLIM_MSG_MC_BEGIN_RECONFIGURATION, true, 0, NULL, 0);
 	w[0] = 0x11;
@@ -325,7 +347,14 @@ static int slim_chan_try(struct lumia_audio *la)
 	w[0] = SLIM_CH; w[1] = 0x83; w[2] = 0; w[3] = 4;
 	ret = ret ?: slim_msg(la, SLIM_MSG_MC_NEXT_DEFINE_CONTENT, true, 0, w, 4);
 	ret = ret ?: slim_msg(la, SLIM_MSG_MC_NEXT_ACTIVATE_CHANNEL, true, 0, w, 1);
+	w[0] = SLIM_CH_R; w[1] = 0x83; w[2] = 0; w[3] = 4;
+	ret = ret ?: slim_msg(la, SLIM_MSG_MC_NEXT_DEFINE_CONTENT, true, 0, w, 4);
+	ret = ret ?: slim_msg(la, SLIM_MSG_MC_NEXT_ACTIVATE_CHANNEL, true, 0, w, 1);
+	/* segment distribution: interval 128 slots, offsets 20 (left) and 28 (right) - the pair the Q6 test
+	 * used for two channels on 2026-11-30 */
 	w[0] = SLIM_CH; w[1] = 0x94; w[2] = 0x0c; w[3] = 4;
+	ret = ret ?: slim_msg(la, SLIM_MSG_MC_NEXT_DEFINE_CHANNEL, true, 0, w, 4);
+	w[0] = SLIM_CH_R; w[1] = 0x9c; w[2] = 0x0c; w[3] = 4;
 	ret = ret ?: slim_msg(la, SLIM_MSG_MC_NEXT_DEFINE_CHANNEL, true, 0, w, 4);
 	ret = ret ?: slim_msg(la, SLIM_MSG_MC_RECONFIGURE_NOW, true, 0, NULL, 0);
 	if (!ret)
@@ -343,12 +372,19 @@ static void slim_chan_down(struct lumia_audio *la)
 	slim_msg(la, SLIM_MSG_MC_BEGIN_RECONFIGURATION, true, 0, NULL, 0);
 	w[0] = SLIM_CH;
 	slim_msg(la, SLIM_MSG_MC_NEXT_REMOVE_CHANNEL, true, 0, w, 1);
+	w[0] = SLIM_CH_R;
+	slim_msg(la, SLIM_MSG_MC_NEXT_REMOVE_CHANNEL, true, 0, w, 1);
 	slim_msg(la, SLIM_MSG_MC_RECONFIGURE_NOW, true, 0, NULL, 0);
 	w[0] = APPS_PORT;
 	slim_msg(la, SLIM_MSG_MC_DISCONNECT_PORT, false, la->msm_pgd->laddr, w, 1);
+	w[0] = APPS_PORT_R;
+	slim_msg(la, SLIM_MSG_MC_DISCONNECT_PORT, false, la->msm_pgd->laddr, w, 1);
 	w[0] = TABLA_RX_PORT;
 	slim_msg(la, SLIM_MSG_MC_DISCONNECT_PORT, false, la->tabla->laddr, w, 1);
+	w[0] = TABLA_RX_PORT_R;
+	slim_msg(la, SLIM_MSG_MC_DISCONNECT_PORT, false, la->tabla->laddr, w, 1);
 	slim_writeb(la->tabla_intf, TABLA_REG(0x040 + TABLA_RX_PORT), 0);
+	slim_writeb(la->tabla_intf, TABLA_REG(0x040 + TABLA_RX_PORT_R), 0);
 	la->chan_active = false;
 	/* the Tabla closes the port asynchronously: wait for PORT_CLOSED (downstream waits on dai_wait) */
 	for (i = 0; i < 50; i++) {
@@ -364,11 +400,11 @@ static void slim_chan_down(struct lumia_audio *la)
  * is silent although everything else runs (seen when streams start/stop every few seconds). Verify and
  * redo the whole connect/define/activate sequence until the port is active. */
 static unsigned int chan_retries, chan_failures;
-static int chan_last_state = -1;
+static int chan_last_state = -1, chan_last_state_r = -1;
 
 static int slim_chan_up(struct lumia_audio *la)
 {
-	int attempt, t, st = -1, ret = 0;
+	int attempt, t, st = -1, st_r = -1, ret = 0;
 
 	for (attempt = 0; attempt < 4; attempt++) {
 		if (attempt) {
@@ -383,20 +419,25 @@ static int slim_chan_up(struct lumia_audio *la)
 		for (t = 0; t < 20; t++) {
 			usleep_range(1000, 1500);
 			st = slim_readb(la->tabla_intf, TABLA_REG(0x80 + TABLA_RX_PORT));
-			if (st == 0x21)	/* active; 0x00/0x20/0x42 = not connected, 0x41 = overflowed */
+			st_r = slim_readb(la->tabla_intf, TABLA_REG(0x80 + TABLA_RX_PORT_R));
+			/* active; 0x00/0x20/0x42 = not connected, 0x41 = overflowed */
+			if (st == 0x21 && st_r == 0x21)
 				break;
 		}
 		chan_last_state = st;
-		if (st == 0x21) {
+		chan_last_state_r = st_r;
+		if (st == 0x21 && st_r == 0x21) {
 			if (attempt)
 				dev_info(&la->pdev->dev, "Tabla RX port active after %d retries\n", attempt);
 			return 0;
 		}
-		dev_warn(&la->pdev->dev, "Tabla RX port state 0x%02x (src 0x%02x), not active: retry\n", st,
-			 slim_readb(la->tabla_intf, TABLA_REG(0x60 + TABLA_RX_PORT)));
+		dev_warn(&la->pdev->dev, "Tabla RX ports state 0x%02x/0x%02x (src 0x%02x/0x%02x), not active: retry\n",
+			 st, st_r, slim_readb(la->tabla_intf, TABLA_REG(0x60 + TABLA_RX_PORT)),
+			 slim_readb(la->tabla_intf, TABLA_REG(0x60 + TABLA_RX_PORT_R)));
 	}
 	chan_failures++;
-	dev_err(&la->pdev->dev, "Tabla RX port not active after %d attempts (state 0x%02x)\n", attempt, st);
+	dev_err(&la->pdev->dev, "Tabla RX ports not active after %d attempts (state 0x%02x/0x%02x)\n", attempt,
+		st, st_r);
 	/* keep the stream running (it may still be silent) rather than failing the PCM prepare */
 	return ret;
 }
@@ -404,50 +445,78 @@ static int slim_chan_up(struct lumia_audio *la)
 /* ------------------------------------------------------------------------------------------------ */
 /* BAM pipe (system mode consumer: memory -> SLIMbus port)                                          */
 
-static void desc_put(struct lumia_audio *la, unsigned int period)
+/* Split ALSA period `period` (interleaved S16 stereo) into the next pair of staging slots and queue one
+ * descriptor per pipe: left -> la->pipe, right -> la->pipe_r. */
+static void period_queue(struct lumia_audio *la, unsigned int period)
 {
 	struct snd_pcm_runtime *rt = la->substream->runtime;
-	u32 *d = la->desc_virt + la->wofs;
+	unsigned int slot = la->queued % STG_SLOTS, n = la->period_bytes / 4, i;
+	const s16 *src = (const s16 *)(rt->dma_area + period * la->period_bytes);
+	s16 *l = la->stg_virt + slot * STG_SLOT_SZ;
+	s16 *r = la->stg_virt + (STG_SLOTS + slot) * STG_SLOT_SZ;
+	u32 *d;
 
-	d[0] = rt->dma_addr + period * la->period_bytes;
-	d[1] = la->period_bytes & 0xffff;	/* size [15:0], flags [31:16] = 0 */
+	for (i = 0; i < n; i++) {
+		l[i] = src[2 * i];
+		r[i] = src[2 * i + 1];
+	}
+	d = la->desc_virt + la->wofs;
+	d[0] = la->stg_phys + slot * STG_SLOT_SZ;
+	d[1] = (n * 2) & 0xffff;		/* size [15:0], flags [31:16] = 0 */
 	la->wofs = (la->wofs + 8) % DESC_FIFO_SZ;
+	d = la->desc_virt_r + la->wofs_r;
+	d[0] = la->stg_phys + (STG_SLOTS + slot) * STG_SLOT_SZ;
+	d[1] = (n * 2) & 0xffff;
+	la->wofs_r = (la->wofs_r + 8) % DESC_FIFO_SZ;
+	la->queued++;
 }
 
-static void bam_start(struct lumia_audio *la)
+static void bam_pipe_setup(struct lumia_audio *la, int p, dma_addr_t desc_phys, void *desc_virt)
 {
-	int p = la->pipe;
-	unsigned int i;
-
 	writel(1, la->bam + BAM_P_RST(p));
 	writel(0, la->bam + BAM_P_RST(p));
 	writel(0, la->bam + BAM_P_IRQ_EN(p));
 	writel(BAM_P_SYS_MODE, la->bam + BAM_P_CTRL(p));
 	writel(0x200, la->bam + BAM_P_EVNT_TRSHLD(p));
-	writel(la->desc_phys, la->bam + BAM_P_DESC_ADDR(p));
+	writel(desc_phys, la->bam + BAM_P_DESC_ADDR(p));
 	writel(DESC_FIFO_SZ, la->bam + BAM_P_FIFO_SIZES(p));
-	memset(la->desc_virt, 0, DESC_FIFO_SZ);
-	la->wofs = la->rofs = 0;
+	memset(desc_virt, 0, DESC_FIFO_SZ);
+}
+
+static void bam_start(struct lumia_audio *la)
+{
+	unsigned int i, ahead = min_t(unsigned int, QUEUE_AHEAD, la->periods - 1);
+
+	bam_pipe_setup(la, la->pipe, la->desc_phys, la->desc_virt);
+	bam_pipe_setup(la, la->pipe_r, la->desc_phys_r, la->desc_virt_r);
+	la->wofs = la->rofs = la->wofs_r = 0;
 	la->done = 0;
-	for (i = 0; i < la->periods; i++)
-		desc_put(la, i);
-	la->next_queue = 0;
+	la->queued = 0;
+	for (i = 0; i < ahead; i++)
+		period_queue(la, i);
+	la->next_queue = ahead % la->periods;
 	wmb();
-	writel(BAM_P_SYS_MODE | BAM_P_EN, la->bam + BAM_P_CTRL(p));
-	writel(la->wofs, la->bam + BAM_P_EVNT_REG(p));
+	/* both pipes enabled back to back so left and right start on the same SLIMbus frame (or close) */
+	writel(BAM_P_SYS_MODE | BAM_P_EN, la->bam + BAM_P_CTRL(la->pipe));
+	writel(BAM_P_SYS_MODE | BAM_P_EN, la->bam + BAM_P_CTRL(la->pipe_r));
+	writel(la->wofs, la->bam + BAM_P_EVNT_REG(la->pipe));
+	writel(la->wofs_r, la->bam + BAM_P_EVNT_REG(la->pipe_r));
 }
 
 static void bam_stop(struct lumia_audio *la)
 {
 	writel(BAM_P_SYS_MODE, la->bam + BAM_P_CTRL(la->pipe));
+	writel(BAM_P_SYS_MODE, la->bam + BAM_P_CTRL(la->pipe_r));
 }
 
 /* The MSM PGD port must be enabled while the channel is defined/activated, otherwise it does not latch
  * the channel parameters (PGD_PORT_PARAM stays 0) and never requests data. */
 static void pgd_port_enable(struct lumia_audio *la, bool on)
 {
-	writel(on ? PGD_PORT_CFG_WM(8) | PGD_PORT_CFG_PACK | PGD_PORT_CFG_EN : 0,
-	       la->slim + PGD_PORT_CFG(APPS_PORT));
+	u32 v = on ? PGD_PORT_CFG_WM(8) | PGD_PORT_CFG_PACK | PGD_PORT_CFG_EN : 0;
+
+	writel(v, la->slim + PGD_PORT_CFG(APPS_PORT));
+	writel(v, la->slim + PGD_PORT_CFG(APPS_PORT_R));
 }
 
 static enum hrtimer_restart lumia_timer(struct hrtimer *t)
@@ -462,11 +531,12 @@ static enum hrtimer_restart lumia_timer(struct hrtimer *t)
 		spin_unlock_irqrestore(&la->lock, flags);
 		return HRTIMER_NORESTART;
 	}
+	/* progress is taken from the left pipe; the right one runs on the same SLIMbus frame clock */
 	r = readl(la->bam + BAM_P_SW_OFSTS(la->pipe)) & 0xffff;
 	while (la->rofs != r && n < MAX_PERIODS) {
-		/* descriptor of period next_queue finished: re-queue it (ring of `periods` buffers) */
+		/* one period played: split + queue the period QUEUE_AHEAD periods further on */
 		la->rofs = (la->rofs + 8) % DESC_FIFO_SZ;
-		desc_put(la, la->next_queue);
+		period_queue(la, la->next_queue);
 		la->next_queue = (la->next_queue + 1) % la->periods;
 		la->done++;
 		n++;
@@ -474,6 +544,7 @@ static enum hrtimer_restart lumia_timer(struct hrtimer *t)
 	if (n) {
 		wmb();
 		writel(la->wofs, la->bam + BAM_P_EVNT_REG(la->pipe));
+		writel(la->wofs_r, la->bam + BAM_P_EVNT_REG(la->pipe_r));
 	}
 	spin_unlock_irqrestore(&la->lock, flags);
 	if (n)
@@ -491,11 +562,11 @@ static const struct snd_pcm_hardware lumia_pcm_hw = {
 	.formats = SNDRV_PCM_FMTBIT_S16_LE,
 	.rates = SNDRV_PCM_RATE_48000,
 	.rate_min = 48000, .rate_max = 48000,
-	.channels_min = 1, .channels_max = 1,
+	.channels_min = 2, .channels_max = 2,	/* v6: stereo (plug/dmix upmix mono sources) */
 	.buffer_bytes_max = MAX_PERIODS * 0x8000,
-	.period_bytes_min = 960,		/* 10 ms */
-	.period_bytes_max = 0x8000,
-	.periods_min = 2, .periods_max = MAX_PERIODS,
+	.period_bytes_min = 1920,		/* 10 ms */
+	.period_bytes_max = 2 * STG_SLOT_SZ,
+	.periods_min = QUEUE_AHEAD + 1, .periods_max = MAX_PERIODS,
 };
 
 static int lumia_pcm_open(struct snd_soc_component *c, struct snd_pcm_substream *ss)
@@ -599,7 +670,7 @@ static struct snd_soc_dai_driver lumia_cpu_dai = {
 		.stream_name = "SLIM Playback",
 		.formats = SNDRV_PCM_FMTBIT_S16_LE,
 		.rates = SNDRV_PCM_RATE_48000,
-		.channels_min = 1, .channels_max = 1,
+		.channels_min = 2, .channels_max = 2,
 	},
 };
 
@@ -713,11 +784,13 @@ static int lumia_dig_chan_up(struct lumia_audio *la)
 	int vol, hvl, hvr, ret;
 
 	if (la->chan_active && la->dig_on &&
-	    slim_readb(la->tabla_intf, TABLA_REG(0x80 + TABLA_RX_PORT)) == 0x21)
+	    slim_readb(la->tabla_intf, TABLA_REG(0x80 + TABLA_RX_PORT)) == 0x21 &&
+	    slim_readb(la->tabla_intf, TABLA_REG(0x80 + TABLA_RX_PORT_R)) == 0x21)
 		return 0;
 	if (la->chan_active) {
-		dev_warn(&la->pdev->dev, "Tabla RX port not active (0x%02x): rebuilding channel\n",
-			 slim_readb(la->tabla_intf, TABLA_REG(0x80 + TABLA_RX_PORT)));
+		dev_warn(&la->pdev->dev, "Tabla RX ports not active (0x%02x/0x%02x): rebuilding channels\n",
+			 slim_readb(la->tabla_intf, TABLA_REG(0x80 + TABLA_RX_PORT)),
+			 slim_readb(la->tabla_intf, TABLA_REG(0x80 + TABLA_RX_PORT_R)));
 		slim_chan_down(la);
 	}
 	if (!la->dig_on) {
@@ -798,7 +871,7 @@ static struct snd_soc_dai_driver tabla_dai = {
 		.stream_name = "AIF1 Playback",
 		.formats = SNDRV_PCM_FMTBIT_S16_LE,
 		.rates = SNDRV_PCM_RATE_48000,
-		.channels_min = 1, .channels_max = 1,
+		.channels_min = 2, .channels_max = 2,
 	},
 	.ops = &tabla_dai_ops,
 };
@@ -856,7 +929,7 @@ static int lumia_dbg_show(struct seq_file *s, void *unused)
 	static const u16 cregs[] = { 0x080, 0x088, 0x101, 0x108, 0x109, 0x1a2, 0x1ca, 0x1cd, 0x1cf, 0x1d5,
 				     0x1d7, 0x2c4, 0x2c5, 0x2c7, 0x2cd, 0x301, 0x30d, 0x30f, 0x386, 0x3ae,
 				     0x192, 0x194, 0x1ab, 0x1ae, 0x1b1, 0x1b3, 0x1b4, 0x1b7, 0x1b9, 0x2b7, 0x2bf, 0x380, 0x383 };
-	static const u16 iregs[] = { 0x034, 0x035, 0x036, 0x04a, 0x06a, 0x08a, 0x1a8 };
+	static const u16 iregs[] = { 0x034, 0x035, 0x036, 0x04a, 0x04b, 0x06a, 0x06b, 0x08a, 0x08b, 0x1a8, 0x1ac };
 	struct lumia_audio *la = la_priv;
 	int i;
 
@@ -873,8 +946,13 @@ static int lumia_dbg_show(struct seq_file *s, void *unused)
 		   APPS_PORT, readl(la->slim + PGD_PORT_CFG(APPS_PORT)), readl(la->slim + PGD_PORT_STAT(APPS_PORT)),
 		   readl(la->slim + PGD_PORT_CFG(APPS_PORT) + 8), la->pipe, readl(la->bam + BAM_P_CTRL(la->pipe)),
 		   readl(la->bam + BAM_P_SW_OFSTS(la->pipe)), readl(la->bam + BAM_P_EVNT_REG(la->pipe)));
-	seq_printf(s, "chan_retries %u chan_failures %u last_port_state 0x%02x\n", chan_retries,
-		   chan_failures, chan_last_state & 0xff);
+	seq_printf(s, "msm port %d: cfg %08x stat %08x param %08x; pipe %d ctrl %08x sw_ofsts %08x evnt %08x\n",
+		   APPS_PORT_R, readl(la->slim + PGD_PORT_CFG(APPS_PORT_R)),
+		   readl(la->slim + PGD_PORT_STAT(APPS_PORT_R)), readl(la->slim + PGD_PORT_CFG(APPS_PORT_R) + 8),
+		   la->pipe_r, readl(la->bam + BAM_P_CTRL(la->pipe_r)), readl(la->bam + BAM_P_SW_OFSTS(la->pipe_r)),
+		   readl(la->bam + BAM_P_EVNT_REG(la->pipe_r)));
+	seq_printf(s, "chan_retries %u chan_failures %u last_port_state 0x%02x/0x%02x\n", chan_retries,
+		   chan_failures, chan_last_state & 0xff, chan_last_state_r & 0xff);
 	seq_printf(s, "path_on %d chan_active %d running %d done %u periods %u period_bytes %u\n",
 		   la->path_on, la->chan_active, la->running, la->done, la->periods, la->period_bytes);
 	seq_printf(s, "output %s path_output %s\n", output_text[la->output], output_text[la->path_output]);
@@ -948,6 +1026,17 @@ static const struct file_operations lumia_ctl_fops = {
 	.write = lumia_ctl_write,
 };
 
+static void lumia_free_dma(struct lumia_audio *la, struct device *dev)
+{
+	if (la->desc_virt)
+		dma_free_coherent(dev, DESC_FIFO_SZ, la->desc_virt, la->desc_phys);
+	if (la->desc_virt_r)
+		dma_free_coherent(dev, DESC_FIFO_SZ, la->desc_virt_r, la->desc_phys_r);
+	if (la->stg_virt)
+		dma_free_coherent(dev, 2 * STG_SLOTS * STG_SLOT_SZ, la->stg_virt, la->stg_phys);
+	la->desc_virt = la->desc_virt_r = la->stg_virt = NULL;
+}
+
 /* platform driver probe: ASoC needs a bound driver on the component device (fmt_single_name) */
 static int lumia_pdev_probe(struct platform_device *pdev)
 {
@@ -970,13 +1059,20 @@ static int lumia_pdev_probe(struct platform_device *pdev)
 	}
 	stat = readl(la->slim + PGD_PORT_STAT(APPS_PORT));
 	la->pipe = (stat >> 4) & 0xff;
-	dev_info(dev, "Tabla la %u/%u, MSM PGD la %u, apps port %d -> BAM pipe %d\n",
-		 la->tabla->laddr, la->tabla_intf->laddr, la->msm_pgd->laddr, APPS_PORT, la->pipe);
+	stat = readl(la->slim + PGD_PORT_STAT(APPS_PORT_R));
+	la->pipe_r = (stat >> 4) & 0xff;
+	if (!la->pipe_r)		/* PGD port n <-> BAM pipe n + 7 on this SoC */
+		la->pipe_r = APPS_PORT_R + 7;
+	dev_info(dev, "Tabla la %u/%u, MSM PGD la %u, apps ports %d/%d -> BAM pipes %d/%d\n",
+		 la->tabla->laddr, la->tabla_intf->laddr, la->msm_pgd->laddr, APPS_PORT, APPS_PORT_R,
+		 la->pipe, la->pipe_r);
 
 	la->desc_virt = dma_alloc_coherent(dev, DESC_FIFO_SZ, &la->desc_phys, GFP_KERNEL);
-	if (!la->desc_virt) {
+	la->desc_virt_r = dma_alloc_coherent(dev, DESC_FIFO_SZ, &la->desc_phys_r, GFP_KERNEL);
+	la->stg_virt = dma_alloc_coherent(dev, 2 * STG_SLOTS * STG_SLOT_SZ, &la->stg_phys, GFP_KERNEL);
+	if (!la->desc_virt || !la->desc_virt_r || !la->stg_virt) {
 		ret = -ENOMEM;
-		goto err_map;
+		goto err_desc;
 	}
 
 	pmic = bus_find_device_by_name(&platform_bus_type, NULL, "500000.ssbi:pmic");
@@ -1005,7 +1101,7 @@ static int lumia_pdev_probe(struct platform_device *pdev)
 	return 0;
 
 err_desc:
-	dma_free_coherent(dev, DESC_FIFO_SZ, la->desc_virt, la->desc_phys);
+	lumia_free_dma(la, dev);
 err_map:
 	if (la->slim)
 		iounmap(la->slim);
@@ -1026,7 +1122,7 @@ static void lumia_pdev_remove(struct platform_device *pdev)
 		la->path_on = false;
 	}
 	lumia_dig_chan_down(la);
-	dma_free_coherent(&pdev->dev, DESC_FIFO_SZ, la->desc_virt, la->desc_phys);
+	lumia_free_dma(la, &pdev->dev);
 	iounmap(la->slim);
 	iounmap(la->bam);
 }
