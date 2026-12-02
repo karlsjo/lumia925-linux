@@ -105,9 +105,18 @@ class Emby:
         return self.req("/Users/%s/Views" % self.user_id).get("Items", [])
 
     def children(self, parent_id):
-        return self.req("/Users/%s/Items" % self.user_id, {
-            "ParentId": parent_id, "SortBy": "IsFolder,SortName", "SortOrder": "Ascending",
-            "Fields": "RunTimeTicks,ProductionYear,ChildCount,IndexNumber", "Limit": 500}).get("Items", [])
+        items = self.req("/Users/%s/Items" % self.user_id, {
+            "ParentId": parent_id, "SortBy": "SortName", "SortOrder": "Ascending",
+            "Fields": "RunTimeTicks,ProductionYear,ChildCount,IndexNumber,ParentIndexNumber,SortName",
+            "Limit": 500}).get("Items", [])
+        # Sorting by name alone put album tracks and TV episodes out of order (tracks 17, 18, 5, 12, ...).
+        # Folders first, then disc/season + track/episode number, unnumbered items after by name.
+        def key(it):
+            idx = it.get("IndexNumber")
+            return (not it.get("IsFolder"), idx is None, it.get("ParentIndexNumber") or 0, idx or 0,
+                    (it.get("SortName") or it.get("Name") or "").lower())
+        items.sort(key=key)
+        return items
 
     def media_source_id(self, item_id):
         """Emby 4.9 media sources have their own ids (e.g. "mediasource_21787")."""
