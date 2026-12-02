@@ -4,7 +4,7 @@
 # Output: /root/slim-stage/lib/modules/<release>/ (+ depmod), tarball /root/slim-stage/modules.tar.gz
 set -e
 K=/root/slim-src
-O=/root/build-slim
+O=${O:-/root/build-slim}
 WIN=/mnt/c/Users/karls/Lumia925
 REL=$(cat $O/include/config/kernel.release)
 ST=/root/slim-stage/lib/modules/$REL
