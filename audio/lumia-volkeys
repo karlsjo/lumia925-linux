@@ -14,10 +14,10 @@ CARD = "Lumia925"
 STEP_DB, MIN_DB = 3, -60
 RAW0 = 84                      # raw value for 0 dB
 # output -> (control, state file, max dB, default raw when there is no state file yet)
-# headphones: max -6 dB (raised from -12 on 2026-12-02 at the user's request); default -40 dB (= driver default)
+# headphones: max 0 dB (raised -12 -> -6 -> 0 on 2026-12-02 at the user's request); default -40 dB (= driver default)
 OUTPUTS = {
     "Speaker": ("Speaker Digital", "/var/lib/lumia-volume", 0, None),
-    "Headphones": ("Headphone Digital", "/var/lib/lumia-volume-hp", -6, RAW0 - 40),
+    "Headphones": ("Headphone Digital", "/var/lib/lumia-volume-hp", 0, RAW0 - 40),
 }
 
 
