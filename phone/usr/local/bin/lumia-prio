@@ -1,0 +1,309 @@
+#!/usr/bin/env python3
+# Foreground/background CPU priority for the Lumia (/usr/local/bin/lumia-prio, run in a restart loop from
+# /etc/local.d/start.sh). cgroup v2 "cpu" weights, no clock changes:
+#   ui    (800) X, window manager, panel, touch/key daemons, on-screen keyboard  -> touch + drawing stay smooth
+#   audio (800) audio-only players (mpv --no-video, aplay)                       -> music does not stutter
+#   fg    (300) the app that owns the active window (+ all its child processes, e.g. Firefox content)
+#   bg     (25) every other app with a window; with the screen off all apps are bg
+# Weights only matter when the CPU is contended: an idle CPU still runs background apps at full speed.
+# Everything else (sshd, kernel threads, small daemons) stays in the root group.
+# Event-driven via PropertyNotify on the X root window (_NET_ACTIVE_WINDOW / _NET_CLIENT_LIST) and the
+# screen-off flag, plus a cheap scan of new pids only (new audio players). Plain ctypes Xlib (no GTK) to keep it small. Exits when X goes away; the
+# start.sh loop restarts it. touch /etc/lumia-noprio to disable. Log: /var/log/lumia-prio.log
+import ctypes, os, select, sys, time
+
+CG = "/sys/fs/cgroup"
+WEIGHTS = {"ui": 800, "audio": 800, "fg": 300, "bg": 25}
+SCREEN_OFF_FLAG = "/run/lumia-screen-off"
+RESCAN_S = 4.0         # quick scan for new processes (only new pids are read)
+UI_NAMES = {
+    "Xorg", "xfwm4", "xfce4-panel", "wrapper-2.0", "xfdesktop", "xfsettingsd", "xfce4-session", "xfconfd",
+    "xfce4-notifyd", "xfce4-power-manager", "onboard", "dbus-daemon", "at-spi-bus-launcher",
+    "at-spi2-registryd", "dconf-service", "lumia-touchd", "lumia-switcher", "lumia-powerkey", "lumia-volkeys",
+    "lumia-jackd", "lumia-maximize", "lumia-autoscreen", "lumia-osk", "lumia-prio",
+}
+AUDIO_NAMES = {"aplay", "speaker-test", "paplay", "mpg123"}
+
+
+def log(msg):
+    print(time.strftime("%Y-%m-%d %H:%M:%S"), msg, flush=True)
+
+
+# ---------- processes ----------
+_cache = {}     # pid -> (starttime, name, args): cmdline is read once per process
+
+
+def proc_info(pid):
+    """(name, args, ppid) or None. name = script basename for interpreters."""
+    try:
+        with open(f"/proc/{pid}/stat") as f:
+            st = f.read()
+        fields = st[st.rindex(")") + 2:].split()
+        ppid, start = int(fields[1]), fields[19]
+        c = _cache.get(pid)
+        if c and c[0] == start:
+            return c[1], c[2], ppid
+        with open(f"/proc/{pid}/cmdline", "rb") as f:
+            args = [a.decode(errors="replace") for a in f.read().split(b"\0") if a]
+    except (OSError, ValueError, IndexError):
+        return None
+    if not args:
+        if fields[0] != "Z" and int(fields[6]) & 0x00200000:   # PF_KTHREAD... flags are field 9 (index 6)
+            _cache[pid] = (start, None, None)
+        return None                                  # kernel thread (or zombie / exiting)
+    name = os.path.basename(args[0])
+    if name.startswith("python") or name in ("sh", "bash", "perl"):
+        for a in args[1:]:
+            if not a.startswith("-"):
+                name = os.path.basename(a)
+                break
+    _cache[pid] = (start, name, args)
+    return name, args, ppid
+
+
+def all_procs():
+    out = {}
+    pids = [int(p) for p in os.listdir("/proc") if p.isdigit()]
+    for pid in pids:
+        i = proc_info(pid)
+        if i and i[0] is not None:
+            out[pid] = i
+    for pid in set(_cache) - set(pids):
+        del _cache[pid]
+    return out
+
+
+def static_group(name, args):
+    if name in UI_NAMES:
+        return "ui"
+    if name in AUDIO_NAMES or (name == "mpv" and ("--no-video" in args or "--vid=no" in args)):
+        return "audio"
+    return None
+
+
+# ---------- cgroups ----------
+def cg_setup():
+    if not os.path.exists(f"{CG}/cgroup.controllers"):
+        os.makedirs(CG, exist_ok=True)
+        if os.system(f"mount -t cgroup2 none {CG}") != 0:
+            log("cannot mount cgroup2")
+            sys.exit(1)
+    with open(f"{CG}/cgroup.subtree_control", "w") as f:
+        f.write("+cpu")
+    for g, w in WEIGHTS.items():
+        os.makedirs(f"{CG}/{g}", exist_ok=True)
+        with open(f"{CG}/{g}/cpu.weight", "w") as f:
+            f.write(str(w))
+
+
+def current_group(pid):
+    try:
+        with open(f"/proc/{pid}/cgroup") as f:
+            return f.read().strip().split("::", 1)[-1].lstrip("/")
+    except OSError:
+        return None
+
+
+def move(pid, group):
+    if current_group(pid) == group:
+        return False
+    try:
+        with open(f"{CG}/{group}/cgroup.procs", "w") as f:
+            f.write(str(pid))
+        return True
+    except OSError:
+        return False
+
+
+# ---------- X (ctypes Xlib) ----------
+class X:
+    PropertyNotify, PropertyChangeMask, XA_WINDOW, XA_CARDINAL = 28, 1 << 22, 33, 6
+
+    def __init__(self):
+        self.x = x = ctypes.CDLL("libX11.so.6")
+        x.XOpenDisplay.restype = ctypes.c_void_p
+        x.XDefaultRootWindow.argtypes = [ctypes.c_void_p]
+        x.XDefaultRootWindow.restype = ctypes.c_ulong
+        x.XInternAtom.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_int]
+        x.XInternAtom.restype = ctypes.c_ulong
+        x.XGetWindowProperty.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_long,
+                                         ctypes.c_long, ctypes.c_int, ctypes.c_ulong,
+                                         ctypes.POINTER(ctypes.c_ulong), ctypes.POINTER(ctypes.c_int),
+                                         ctypes.POINTER(ctypes.c_ulong), ctypes.POINTER(ctypes.c_ulong),
+                                         ctypes.POINTER(ctypes.c_void_p)]
+        x.XSelectInput.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_long]
+        x.XConnectionNumber.argtypes = [ctypes.c_void_p]
+        x.XPending.argtypes = [ctypes.c_void_p]
+        x.XNextEvent.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+        x.XFree.argtypes = [ctypes.c_void_p]
+        x.XFlush.argtypes = [ctypes.c_void_p]
+        # A destroyed window (BadWindow) must not kill us: Xlib's default handler calls exit().
+        self._eh = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p)(lambda d, e: 0)
+        x.XSetErrorHandler(self._eh)
+        self.dpy = None
+        for _ in range(30):
+            self.dpy = x.XOpenDisplay(None)
+            if self.dpy:
+                break
+            time.sleep(2)
+        if not self.dpy:
+            log("cannot open X display")
+            sys.exit(1)
+        self.root = x.XDefaultRootWindow(self.dpy)
+        self.a_active = x.XInternAtom(self.dpy, b"_NET_ACTIVE_WINDOW", 0)
+        self.a_clients = x.XInternAtom(self.dpy, b"_NET_CLIENT_LIST", 0)
+        self.a_pid = x.XInternAtom(self.dpy, b"_NET_WM_PID", 0)
+        x.XSelectInput(self.dpy, self.root, self.PropertyChangeMask)
+        x.XFlush(self.dpy)
+        self.fd = x.XConnectionNumber(self.dpy)
+        self.ev = ctypes.create_string_buffer(256)
+
+    def longs(self, win, atom, typ):
+        at, af, n, after, data = (ctypes.c_ulong(), ctypes.c_int(), ctypes.c_ulong(), ctypes.c_ulong(),
+                                  ctypes.c_void_p())
+        if self.x.XGetWindowProperty(self.dpy, win, atom, 0, 1024, 0, typ, ctypes.byref(at), ctypes.byref(af),
+                                     ctypes.byref(n), ctypes.byref(after), ctypes.byref(data)) != 0:
+            return []
+        if not data.value:
+            return []
+        vals = []
+        if af.value == 32:
+            vals = list(ctypes.cast(data, ctypes.POINTER(ctypes.c_ulong))[:n.value])
+        self.x.XFree(data)
+        return vals
+
+    def active(self):
+        v = self.longs(self.root, self.a_active, self.XA_WINDOW)
+        return v[0] if v else 0
+
+    def window_pids(self):
+        """{window: pid} for all managed client windows."""
+        out = {}
+        for w in self.longs(self.root, self.a_clients, self.XA_WINDOW):
+            p = self.longs(w, self.a_pid, self.XA_CARDINAL)
+            if p and p[0] > 1:
+                out[w] = p[0]
+        return out
+
+    def drain(self):
+        """Read all queued events; True if a root property changed."""
+        changed = False
+        while self.x.XPending(self.dpy):
+            self.x.XNextEvent(self.dpy, self.ev)
+            if ctypes.c_int.from_buffer(self.ev).value == self.PropertyNotify:
+                changed = True
+        return changed
+
+
+def x_auth():
+    for p in os.listdir("/proc"):
+        if p.isdigit():
+            i = proc_info(int(p))
+            if i and i[0] == "Xorg" and "-auth" in i[1]:
+                return i[1][i[1].index("-auth") + 1]
+    return None
+
+
+# ---------- policy ----------
+_known = set()
+
+
+def quick_scan():
+    """Only look at processes started since the last scan: new audio players / UI helpers get their group
+    (they inherit the parent's group at fork, e.g. Emby's mpv would otherwise sit in fg/bg)."""
+    pids = set(int(p) for p in os.listdir("/proc") if p.isdigit())
+    new = pids - _known
+    _known.intersection_update(pids)
+    _known.update(new)
+    for pid in set(_cache) - pids:
+        del _cache[pid]
+    for pid in new:
+        i = proc_info(pid)
+        if i and i[0] is not None:
+            g = static_group(i[0], i[1])
+            if g and move(pid, g):
+                log(f"{i[0]} ({pid}) -> {g}")
+
+
+def apply(xs, last):
+    procs = all_procs()
+    children = {}
+    for pid, (_, _, ppid) in procs.items():
+        children.setdefault(ppid, []).append(pid)
+
+    def tree(pid):
+        out, todo = [], [pid]
+        while todo:
+            p = todo.pop()
+            out.append(p)
+            todo.extend(children.get(p, ()))
+        return out
+
+    want = {}
+    for pid, (name, args, _) in procs.items():
+        g = static_group(name, args)
+        if g:
+            want[pid] = g
+    screen_off = os.path.exists(SCREEN_OFF_FLAG)
+    wpids = xs.window_pids()
+    fg_pid = 0 if screen_off else wpids.get(xs.active(), 0)
+    apps = set(p for p in wpids.values() if p in procs and p not in want)
+    for app in apps:
+        g = "fg" if app == fg_pid else "bg"
+        for p in tree(app):
+            if p not in want:          # ui/audio children (e.g. Emby's music mpv) keep their own group
+                want[p] = g
+    moved = sum(move(p, g) for p, g in want.items())
+    _known.clear()
+    _known.update(int(p) for p in os.listdir("/proc") if p.isdigit())
+    fg_name = procs[fg_pid][0] if fg_pid in procs and fg_pid in apps else "-"
+    state = (fg_name, screen_off, tuple(sorted(procs[a][0] for a in apps)))
+    if moved or state != last:
+        log(f"fg={fg_name} screen_off={screen_off} apps={','.join(state[2]) or '-'} moved={moved}")
+    return state
+
+
+def main():
+    if os.path.exists("/etc/lumia-noprio"):
+        log("disabled by /etc/lumia-noprio")
+        time.sleep(3600)
+        return
+    cg_setup()
+    auth = None
+    while not auth:
+        auth = x_auth()
+        if not auth:
+            time.sleep(5)
+    os.environ.update(DISPLAY=":0", XAUTHORITY=auth)
+    xs = X()
+    log("started " + " ".join(f"{g}={w}" for g, w in WEIGHTS.items()))
+    last = apply(xs, None)
+    last_scan = time.monotonic()
+    flag = os.path.exists(SCREEN_OFF_FLAG)
+    while True:
+        r, _, _ = select.select([xs.fd], [], [], 2.0)
+        changed = xs.drain() if r or xs.x.XPending(xs.dpy) else False
+        if r and not changed and not xs.x.XPending(xs.dpy):
+            # readable but no events: check the connection is still alive (X gone -> exit, loop restarts us)
+            try:
+                os.fstat(xs.fd)
+            except OSError:
+                sys.exit(0)
+            if not x_auth():
+                log("X gone")
+                sys.exit(0)
+        if changed:
+            time.sleep(0.15)               # let a window switch settle (several properties change)
+            xs.drain()
+        f = os.path.exists(SCREEN_OFF_FLAG)
+        now = time.monotonic()
+        if changed or f != flag:
+            flag, last_scan = f, now
+            last = apply(xs, last)
+        elif now - last_scan >= RESCAN_S:
+            last_scan = now
+            quick_scan()
+
+
+if __name__ == "__main__":
+    main()

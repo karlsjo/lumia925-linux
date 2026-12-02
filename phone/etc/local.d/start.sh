@@ -9,6 +9,10 @@ export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 sysctl -q -p /etc/sysctl.d/90-lumia-panic.conf
 mountpoint -q /sys/fs/pstore || mount -t pstore pstore /sys/fs/pstore 2>/dev/null
 
+# Compressed swap in RAM (zram, 448 MB lz4): without swap Firefox could exhaust the 856 MB and the phone
+# thrashed to a standstill. /usr/local/sbin/lumia-zram; touch /etc/lumia-nozram to disable.
+[ -x /usr/local/sbin/lumia-zram ] && /usr/local/sbin/lumia-zram
+
 # Keep kernel messages off the screen once userspace runs (cmdline has ignore_loglevel loglevel=8 for boot
 # debugging; fbcon would otherwise draw e.g. wcn36xx lines over the blanked X screen). dmesg still has them.
 echo N > /sys/module/printk/parameters/ignore_loglevel 2>/dev/null; dmesg -n 1
@@ -28,6 +32,11 @@ modprobe lumia-pshold; modprobe pmic8xxx-pwrkey
 # Idle seconds in /etc/lumia-autoscreen (0 = never). Restarted when X restarts.
 [ -x /usr/local/bin/lumia-autoscreen ] && [ -x /usr/local/bin/lumia-powerkey ] && [ ! -e /etc/lumia-nopowerkey ] &&
     setsid sh -c 'sleep 15; while :; do /usr/local/bin/lumia-autoscreen; sleep 10; done' >> /var/log/lumia-autoscreen.log 2>&1 &
+# CPU priority for the active app (/usr/local/bin/lumia-prio): cgroup v2 cpu weights ui/audio 800, foreground
+# app 300, background apps 25 (screen off = all apps background). touch /etc/lumia-noprio to disable.
+# Log: /var/log/lumia-prio.log. Restarted when X restarts.
+[ -x /usr/local/bin/lumia-prio ] && [ ! -e /etc/lumia-noprio ] &&
+    setsid sh -c "sleep 15; while :; do /usr/local/bin/lumia-prio; sleep 10; done" >> /var/log/lumia-prio.log 2>&1 &
 
 # Second core (lumia822-linux c181d3d; was 20 s, 2 s since 2026-12-01 for boot time): kernel boots with maxcpus=1, CPU1 is started from the UEFI
 # parking-protocol mailbox once userspace is up, so a hang costs a reboot. touch /etc/lumia-nosmp to disable.
@@ -53,6 +62,9 @@ C1=/sys/devices/system/cpu/cpu1/online
 # Volume keys (gpio-keys in DT) -> ALSA "Speaker Digital": /usr/local/bin/lumia-volkeys. touch /etc/lumia-novolkeys to disable.
 [ -x /usr/local/bin/lumia-volkeys ] && [ ! -e /etc/lumia-novolkeys ] &&
     setsid sh -c 'sleep 15; exec /usr/local/bin/lumia-volkeys' >> /var/log/lumia-volkeys.log 2>&1 &
+# Headphone jack (PM8921 GPIO 38) -> ALSA "Output" Speaker/Headphones: /usr/local/bin/lumia-jackd. touch /etc/lumia-nojackd to disable.
+[ -x /usr/local/bin/lumia-jackd ] && [ ! -e /etc/lumia-nojackd ] &&
+    setsid sh -c "sleep 15; exec /usr/local/bin/lumia-jackd" >/dev/null 2>&1 &
 
 # GUI (lumia-gui: XFCE + x11vnc on USB), started right away, before Wi-Fi. x11vnc also listens on IPv6
 # without a password; wlan0 does not exist yet (Riva is started below), so disabling IPv6 for new

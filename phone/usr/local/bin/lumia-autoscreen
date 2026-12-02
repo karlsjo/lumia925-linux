@@ -49,8 +49,12 @@ def video_playing():
         if p.isdigit():
             try:
                 with open(f"/proc/{p}/comm") as f:
-                    if f.read().strip() in VIDEO_PLAYERS:
-                        return True
+                    if f.read().strip() not in VIDEO_PLAYERS:
+                        continue
+                with open(f"/proc/{p}/cmdline", "rb") as f:
+                    args = f.read().split(b"\0")
+                if b"--no-video" not in args and b"--vid=no" not in args:   # audio-only mpv: screen may go off
+                    return True
             except OSError:
                 pass
     return False
@@ -103,6 +107,9 @@ def main():
             if t != timeout:
                 log(f"idle timeout {t} s" if t > 0 else "idle timeout off")
             timeout = t
+        if os.path.exists(FLAG):       # screen already off: nothing to decide (no /proc scans while off)
+            time.sleep(POLL_S)
+            continue
         xss.XScreenSaverQueryInfo(dpy, root, info)
         # X's own saver timer stops firing after the clock jumps (1970 -> NTP time at boot), so also use the
         # idle time (ms since the last input) directly; video players keep the screen on.

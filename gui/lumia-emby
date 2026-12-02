@@ -163,9 +163,14 @@ class Player:
             os.unlink(MPV_SOCK)
         except FileNotFoundError:
             pass
-        args = ["mpv", "--input-ipc-server=" + MPV_SOCK, "--title=" + (title or APP)]
+        # Light on CPU/RAM: no Lua scripts (osc ran even without a window), no youtube-dl hook, and a
+        # small network cache (mpv's default is up to 150 MB of RAM per stream).
+        args = ["mpv", "--input-ipc-server=" + MPV_SOCK, "--title=" + (title or APP),
+                "--load-scripts=no", "--osc=no", "--ytdl=no", "--demuxer-max-back-bytes=4MiB"]
         if not video:
-            args += ["--no-video", "--force-window=no"]
+            args += ["--no-video", "--force-window=no", "--demuxer-max-bytes=8MiB"]
+        else:
+            args += ["--demuxer-max-bytes=48MiB"]
         self.proc = subprocess.Popen(args + list(urls), stdin=subprocess.DEVNULL,
                                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
@@ -423,6 +428,8 @@ class App(Gtk.Window):
         self.np.show_all()
 
     def update_np(self):
+        if os.path.exists("/run/lumia-screen-off"):   # nobody can see it: skip the 4 IPC round trips
+            return True
         if self.np.get_visible():
             if not self.player.running():
                 self.np.hide()
