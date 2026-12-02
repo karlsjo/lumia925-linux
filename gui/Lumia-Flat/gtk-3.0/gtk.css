@@ -13,3 +13,19 @@ button, headerbar, .titlebar, toolbar, menubar, notebook > header, notebook tab,
 entry, combobox button, spinbutton button, switch, scale slider, checkbutton check, radiobutton radio {
     background-image: none;
 }
+
+/* Touch: menu rows were ~36 px (about 3 mm on the 925); make them finger sized (2026-12-02).
+ * Icon size in menus comes from xsettings /Gtk/IconSizes "gtk-menu=32,32". */
+menu menuitem, .menu menuitem, .context-menu menuitem {
+    min-height: 60px;
+    padding: 4px 18px;
+}
+menu separator, .menu separator {
+    margin: 4px 0;
+}
+/* the Xfce applications menu (garcon) ignores /Gtk/IconSizes and draws 16 px icons: scale them up and
+ * reserve the extra space with margins (transform does not change the layout size) */
+menu menuitem image, .menu menuitem image {
+    -gtk-icon-transform: scale(2);
+    margin: 0 14px 0 8px;
+}

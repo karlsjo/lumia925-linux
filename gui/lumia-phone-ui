@@ -18,6 +18,10 @@ x xfwm4 /general/theme string Default-xhdpi
 x xfwm4 /general/title_font string "Sans Bold 9"
 # desktop icons
 x xfce4-desktop /desktop-icons/icon-size int 64
+# 2026-12-02: Papirus icons (Adwaita lacks the menu category icons) + Lumia-Flat menu rows 60 px with
+# 2x icons (gtk.css); IconSizes for GTK menus that honour it
+x xsettings /Net/IconThemeName string Papirus
+x xsettings /Gtk/IconSizes string "gtk-menu=32,32"
 
 # One panel at the top. The default bottom dock (panel 2) sits under the docked on-screen keyboard:
 # Onboard shrinks the work area for windows, but panels keep their position. Its launchers
@@ -35,7 +39,7 @@ xfconf-query -c xfce4-panel -p /panels/panel-1/plugin-ids -rR
 xfconf-query -c xfce4-panel -p /panels/panel-1/plugin-ids \
     -n -t int -s 1 -t int -s 13 -t int -s 14 -t int -s 15 -t int -s 16 \
     -t int -s 2 -t int -s 3 -t int -s 6 -t int -s 8 -t int -s 10
-x xfce4-panel /panels/panel-1/size uint 44
+x xfce4-panel /panels/panel-1/size uint 64      # 44 until 2026-12-02 (too small for a finger)
 x xfce4-panel /panels/panel-1/icon-size uint 0
 # tasklist keeps its labels: with show-labels=false it showed no buttons at all here
 xfconf-query -c xfce4-panel -p /plugins/plugin-2/show-labels -r 2>/dev/null
