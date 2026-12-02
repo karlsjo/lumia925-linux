@@ -2,26 +2,92 @@
 # Lumia 925: maximize every new normal application window, like on a phone. xfwm4 has no such option
 # and devilspie2 is not packaged for Alpine, so this listens for new windows through libwnck (already
 # installed for the XFCE tasklist). Started by XFCE autostart (~/.config/autostart/lumia-maximize.desktop).
-# Only NORMAL windows: dialogs, Onboard, the panel and the desktop are left alone.
+# Only NORMAL windows are maximized: dialogs, Onboard, the panel and the desktop are left alone.
+#
+# Fit to screen: every other managed window (dialogs, transient windows, utility windows) that is
+# wider or taller than the work area, or sticks out of it, is shrunk and moved inside it. Example:
+# Firefox's "Close Firefox" dialog came up 1193 px wide on the 768 px screen; shrunk to 768 its
+# text wraps fine. Apps whose minimum size is too large get MAX_FITS attempts, then are left alone.
 import gi
 gi.require_version("Wnck", "3.0")
 gi.require_version("Gtk", "3.0")
-from gi.repository import Gtk, Wnck
+gi.require_version("Gdk", "3.0")
+gi.require_version("GdkX11", "3.0")
+from gi.repository import Gdk, GdkX11, GLib, Gtk, Wnck
 
-# windows that should keep their own size
+# windows that should keep their own size and position
 SKIP = {"onboard", "xfce4-panel", "xfdesktop", "xfce4-notifyd", "wrapper-2.0"}
+FIT_TYPES = {Wnck.WindowType.NORMAL, Wnck.WindowType.DIALOG, Wnck.WindowType.UTILITY,
+             Wnck.WindowType.SPLASHSCREEN}
+MAX_FITS = 5
+M = Wnck.WindowMoveResizeMask
+
+fits = {}  # xid -> number of fit attempts
+
+
+def skipped(win):
+    return (win.get_class_instance_name() or "").lower() in SKIP
+
+
+def workarea():
+    a = Gdk.Display.get_default().get_monitor(0).get_workarea()
+    return a.x, a.y, a.width, a.height
+
+
+def fit(win):
+    """Shrink/move win so its frame lies inside the work area. Returns False (for GLib timeouts)."""
+    if win.get_window_type() not in FIT_TYPES or skipped(win):
+        return False
+    if win.is_maximized() or win.is_fullscreen() or win.is_minimized():
+        return False
+    xid = win.get_xid()
+    if fits.get(xid, 0) >= MAX_FITS:
+        return False
+    ax, ay, aw, ah = workarea()
+    # wnck's get_geometry() does not include xfwm4's decorations here -> ask GDK for the real frame
+    try:
+        gw = GdkX11.X11Window.foreign_new_for_display(Gdk.Display.get_default(), xid)
+        f = gw.get_frame_extents()
+        x, y, w, h = f.x, f.y, f.width, f.height
+    except Exception:
+        x, y, w, h = win.get_geometry()
+    cx, cy, cw, ch = win.get_client_window_geometry()
+    dw, dh = w - cw, h - ch  # decoration sizes
+    nw = min(w, aw)
+    ncw = nw - dw
+    nch = ch
+    if ncw < cw:
+        # narrower -> wrapped text needs more lines; dialogs with a fixed size clamp this to
+        # their natural height for the new width, resizable windows just get a bit taller
+        nch = ch * cw // ncw
+    nh = min(nch + dh, ah)
+    nch = nh - dh
+    nx = min(max(x, ax), ax + aw - nw)
+    ny = min(max(y, ay), ay + ah - nh)
+    if (nx, ny, nw, nh) == (x, y, w, h):
+        return False
+    fits[xid] = fits.get(xid, 0) + 1
+    # xfwm4 takes x/y as the frame position and width/height as the client size
+    win.set_geometry(Wnck.WindowGravity.NORTHWEST, M.X | M.Y | M.WIDTH | M.HEIGHT, nx, ny, ncw, nch)
+    return False
+
+
+def on_geometry_changed(win):
+    GLib.timeout_add(150, fit, win)
 
 
 def on_opened(screen, win):
-    if win.get_window_type() != Wnck.WindowType.NORMAL:
+    win.connect("geometry-changed", on_geometry_changed)
+    if (win.get_window_type() == Wnck.WindowType.NORMAL and not skipped(win)
+            # transient windows (e.g. "Save as" dialogs some apps mark as NORMAL) keep their size
+            and win.get_transient() is None):
+        win.maximize()
         return
-    app = win.get_class_instance_name() or ""
-    if app.lower() in SKIP:
-        return
-    # transient windows (e.g. "Save as" dialogs some apps mark as NORMAL) keep their size
-    if win.get_transient() is not None:
-        return
-    win.maximize()
+    GLib.timeout_add(150, fit, win)
+
+
+def on_closed(screen, win):
+    fits.pop(win.get_xid(), None)
 
 
 screen = Wnck.Screen.get_default()
@@ -29,4 +95,5 @@ screen.force_update()
 for w in screen.get_windows():  # windows that were already open when we started
     on_opened(screen, w)
 screen.connect("window-opened", on_opened)
+screen.connect("window-closed", on_closed)
 Gtk.main()
