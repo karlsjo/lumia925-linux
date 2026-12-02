@@ -10,7 +10,7 @@
 #   two fingers  -> smooth scrolling on a second device (high-resolution wheel, see SCROLL_NAME), no
 #                   button press; the content follows the
 #                   fingers ("natural" scrolling, as on a phone)
-#   Back/Start/Search capacitive keys -> passed through unchanged
+#   Back/Search capacitive keys -> passed through unchanged; Start -> app switcher (open_switcher)
 # The button press for one finger is held back for PRESS_DELAY so that a second finger landing
 # shortly after the first does not click or start a text selection.
 #
@@ -55,6 +55,39 @@ KEYLIGHT_ON = 16          # of 31
 KEYLIGHT_TIMEOUT = 3.0
 KEYLIGHT_FADE = 0.6       # s to dim from KEYLIGHT_ON to off, one brightness step at a time
 SCREEN_OFF_FLAG = "/run/lumia-screen-off"
+# Start (middle) key opens/closes the full screen app switcher (gui/lumia-switcher, 2026-12-02) instead of
+# going to X: SIGUSR1 straight to its resident process (no ~0.5 s Python start), else start it.
+SWITCHER = "/usr/local/bin/lumia-switcher"
+SWITCHER_PIDFILES = ["/run/user/0/lumia-switcher.pid", "/tmp/lumia-switcher-0.pid"]
+
+
+def open_switcher():
+    for pf in SWITCHER_PIDFILES:
+        try:
+            pid = int(open(pf).read())
+            if b"lumia-switcher" in open("/proc/%d/cmdline" % pid, "rb").read():
+                os.kill(pid, signal.SIGUSR1)
+                return
+        except (OSError, ValueError):
+            pass
+    # not resident (yet): start it with the X session's environment
+    env = dict(os.environ, DISPLAY=":0")
+    for pid in os.listdir("/proc"):
+        try:
+            if pid.isdigit() and open("/proc/%s/comm" % pid).read().strip() == "xfce4-session":
+                for kv in open("/proc/%s/environ" % pid, "rb").read().split(b"\0"):
+                    k, _, v = kv.decode(errors="replace").partition("=")
+                    if k in ("DISPLAY", "XAUTHORITY", "DBUS_SESSION_BUS_ADDRESS", "HOME"):
+                        env[k] = v
+                break
+        except OSError:
+            pass
+    try:
+        import subprocess
+        subprocess.Popen([SWITCHER], env=env, start_new_session=True, stdin=subprocess.DEVNULL,
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except OSError as ex:
+        print("lumia-touchd: cannot start", SWITCHER, ex, flush=True)
 
 
 class KeyLight:
@@ -270,6 +303,7 @@ def main():
     os.set_blocking(wake_r, False)
     os.set_blocking(wake_w, False)
     signal.signal(signal.SIGUSR1, lambda *_: None)
+    signal.signal(signal.SIGCHLD, signal.SIG_IGN)    # auto-reap a switcher started by open_switcher()
     signal.set_wakeup_fd(wake_w)
     screen_off = False
 
@@ -342,6 +376,9 @@ def main():
                         slots[cur][0] = ev.value
                     elif ev.code == e.ABS_MT_POSITION_Y and cur in slots:
                         slots[cur][1] = ev.value
+                elif ev.type == e.EV_KEY and ev.code == e.KEY_HOMEPAGE:
+                    if ev.value == 1:            # press (not release / autorepeat)
+                        open_switcher()
                 elif ev.type == e.EV_KEY and ev.code in KEYS:
                     ui.write(e.EV_KEY, ev.code, ev.value); ui.syn()
                 elif ev.type == e.EV_SYN and ev.code == e.SYN_REPORT:
