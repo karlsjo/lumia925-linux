@@ -22,3 +22,24 @@ drivers, builds and logs are ignored on purpose (see `.gitignore`).
 
 Booting Linux: power on (or reboot) with **Volume Down** held. SSH: `root@192.168.42.1` (USB) or the
 phone's Wi-Fi address.
+
+## License
+
+Copyright (c) 2026 Karl Sjökvist.
+
+Unless a file says otherwise, everything in this repository is licensed under the
+**GNU General Public License v2.0 only** (`GPL-2.0-only`), see [`LICENSE`](LICENSE). The kernel
+modules carry `SPDX-License-Identifier: GPL-2.0` headers.
+
+Third-party code:
+
+- **[lumia822-linux](https://github.com/msshhp/lumia822-linux)** by msshhp, MIT license
+  ([`LICENSES/MIT-lumia822-linux.txt`](LICENSES/MIT-lumia822-linux.txt)). This project is built on
+  its kernel patches, config, UEFI loader and rootfs. `phone/init` and `phone/etc/local.d/start.sh`
+  are modified versions of its `rootfs/init` and `rootfs/wifi-start.sh` and remain under the MIT
+  license.
+- `touch/qcom-ctrl.c.v6.6` is taken from the Linux kernel (`GPL-2.0`), with its original header.
+- `wpinternals-busname-fix.patch` is a patch for
+  [WPinternals](https://github.com/ReneLergner/WPinternals) (MIT license, Rene Lergner).
+
+No firmware, FFU images, bootloaders or Windows drivers are included. Get them from your own device.

@@ -1,4 +1,5 @@
 #!/bin/bash
+REPO=${REPO:-$(cd "$(dirname "$0")/.." && pwd)}   # repo root, from this script's location
 # Put the Lumia 925 Windows (QCpep8960.sys) SAW2 values into the msm8960 SPM entry of the slim tree
 # and refresh cpuidle/0001-msm8960-spm-cpuidle.patch from it.
 set -e
@@ -30,5 +31,5 @@ open(p, "w").write(s)
 PY
 grep -n -A6 "static const struct spm_reg_data spm_reg_8960_cpu" $f
 { diff -u drivers/soc/qcom/spm.c.orig drivers/soc/qcom/spm.c; diff -u drivers/cpuidle/cpuidle-qcom-spm.c.orig drivers/cpuidle/cpuidle-qcom-spm.c; } \
-    | sed 's#^--- drivers/#--- a/drivers/#; s#^+++ drivers/#+++ b/drivers/#' > /mnt/c/Users/karls/Lumia925/cpuidle/0001-msm8960-spm-cpuidle.patch || true
-wc -l /mnt/c/Users/karls/Lumia925/cpuidle/0001-msm8960-spm-cpuidle.patch
+    | sed 's#^--- drivers/#--- a/drivers/#; s#^+++ drivers/#+++ b/drivers/#' > $REPO/cpuidle/0001-msm8960-spm-cpuidle.patch || true
+wc -l $REPO/cpuidle/0001-msm8960-spm-cpuidle.patch

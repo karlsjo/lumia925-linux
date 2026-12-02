@@ -1,4 +1,7 @@
 #!/bin/sh
+# SPDX-License-Identifier: MIT
+# Based on rootfs/wifi-start.sh from lumia822-linux, Copyright (c) 2026 msshhp (https://github.com/msshhp/lumia822-linux).
+# Modifications Copyright (c) 2026 Karl Sjökvist. MIT license: see LICENSES/MIT-lumia822-linux.txt.
 # Wi-Fi bring-up hook (/etc/local.d/start.sh, started by /init). Log: /var/log/wifi.log
 exec >> /var/log/wifi.log 2>&1
 # /init starts this without PATH; python daemons (subprocess) would then only search /bin:/usr/bin

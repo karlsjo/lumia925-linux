@@ -1,4 +1,4 @@
-﻿param([string]$LogPath = "C:\Users\karls\Lumia925\usb-monitor.log", [int]$Minutes = 90)
+﻿param([string]$LogPath = (Join-Path $PSScriptRoot 'usb-monitor.log'), [int]$Minutes = 90)
 # Logs every arrival/removal of Nokia/Microsoft/Qualcomm USB devices, polling twice per second.
 $pattern = '^USB\\'
 function Get-Snapshot {

@@ -1,6 +1,7 @@
 #!/bin/bash
+REPO=${REPO:-$(cd "$(dirname "$0")/.." && pwd)}   # repo root, from this script's location
 set -e
-K=/mnt/c/Users/karls/Lumia925/kernel-slim
+K=$REPO/kernel-slim
 dtc -q -I dtb -O dts -o /root/cur.dts $K/lumia925-current.dtb
 sed -n '/^\tsoc {/,+6p' /root/cur.dts
 python3 $K/mk-spm-dtb.py /root/cur.dts /root/spm.dts

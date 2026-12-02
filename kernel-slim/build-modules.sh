@@ -1,11 +1,12 @@
 #!/bin/bash
+REPO=${REPO:-$(cd "$(dirname "$0")/.." && pwd)}   # repo root, from this script's location
 # Build every module the Lumia 925 uses against the slim kernel (/root/build-slim) and stage them with the
 # same layout as the old /lib/modules/7.3.0-lumia (extra/, extra/power/, extra/sound/, audio/).
 # Output: /root/slim-stage/lib/modules/<release>/ (+ depmod), tarball /root/slim-stage/modules.tar.gz
 set -e
 K=/root/slim-src
 O=${O:-/root/build-slim}
-WIN=/mnt/c/Users/karls/Lumia925
+WIN=$REPO
 REL=$(cat $O/include/config/kernel.release)
 ST=/root/slim-stage/lib/modules/$REL
 W=/root/slimmod

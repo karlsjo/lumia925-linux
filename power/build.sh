@@ -1,8 +1,9 @@
 #!/bin/sh
+REPO=${REPO:-$(cd "$(dirname "$0")/.." && pwd)}   # repo root, from this script's location
 # Build lumia-pshold.ko (out of tree) and the in-tree pmic8xxx-pwrkey.ko in WSL; stage in power/out/.
 set -e
 K=/root/build/linux-7.3
-SRC=/mnt/c/Users/karls/Lumia925/power
+SRC=$REPO/power
 W=/root/lumia-power
 OUT=$SRC/out
 MK="make -C $K ARCH=arm CROSS_COMPILE=arm-linux-gnueabihf-"

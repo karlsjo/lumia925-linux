@@ -1,4 +1,7 @@
 #!/bin/sh
+# SPDX-License-Identifier: MIT
+# Based on rootfs/init from lumia822-linux, Copyright (c) 2026 msshhp (https://github.com/msshhp/lumia822-linux).
+# Modifications Copyright (c) 2026 Karl Sjökvist. MIT license: see LICENSES/MIT-lumia822-linux.txt.
 # Lumia 822 Alpine init. Stage 1 runs from the initramfs and switches root into the persistent
 # ext4 image \Linux\rootfs.img on the Windows Data partition (C:\Data); stage 2 (PERSIST=1)
 # runs from that image. If the image can't be mounted, everything runs from RAM instead

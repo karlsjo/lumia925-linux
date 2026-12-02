@@ -3,7 +3,7 @@
 #   -Undo   restores the original path (\windows\system32\boot\resetphone.efi) and turns the flags off.
 param([switch]$Undo, [string]$Store = "F:\EFIESP\efi\Microsoft\Boot\BCD")
 $ErrorActionPreference = 'Stop'
-$log = "C:\Users\karls\Lumia925\set-bcd-linux.log"
+$log = Join-Path $PSScriptRoot 'set-bcd-linux.log'
 Start-Transcript -Path $log -Append | Out-Null
 try {
     $admin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
@@ -11,7 +11,9 @@ try {
     if (-not (Test-Path $Store)) { throw "Hittar inte BCD på $Store. Är telefonen i masslagringsläge?" }
 
     $entry = '{bd8951c4-eabd-4c6f-aafb-4ddb4eb0469b}'
-    $bk = "C:\Users\karls\Lumia925\backup\BCD-" + (Get-Date -Format 'yyyyMMdd-HHmmss')
+    $bkDir = Join-Path $PSScriptRoot 'backup'
+    New-Item -ItemType Directory -Force $bkDir | Out-Null
+    $bk = Join-Path $bkDir ('BCD-' + (Get-Date -Format 'yyyyMMdd-HHmmss'))
     Copy-Item $Store $bk
     Write-Host "Säkerhetskopia av BCD: $bk"
 

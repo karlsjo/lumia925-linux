@@ -1,9 +1,10 @@
 #!/bin/bash
+REPO=${REPO:-$(cd "$(dirname "$0")/.." && pwd)}   # repo root, from this script's location
 # Stream the Lumia's kernel log to the PC in real time (pstore/ramoops does not survive a reset on
 # this phone). Reconnects after every reboot. Output: crashlog/kmsg-<date>.log
 # Each line from the phone is prefixed with the PC time; every 30 s a STAT line (uptime, load,
 # battery mV/temp, free memory) is interleaved so the last moments before a crash are visible.
-OUT=/c/Users/karls/Lumia925/crashlog/kmsg-$(date +%Y%m%d).log
+OUT=$REPO/crashlog/kmsg-$(date +%Y%m%d).log
 PHONE=root@192.168.0.139
 while :; do
     echo "=== $(date '+%F %T') connecting" >> "$OUT"

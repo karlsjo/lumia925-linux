@@ -3,7 +3,7 @@
 # Run as administrator.   -Undo   turns sharing off and restores the ICS address.
 param([switch]$Undo, [string]$Public = 'Wi-Fi', [string]$Private = 'Ethernet 3')
 $ErrorActionPreference = 'Stop'
-$log = "C:\Users\karls\Lumia925\usb-internet.log"
+$log = Join-Path $PSScriptRoot 'usb-internet.log'
 Start-Transcript -Path $log -Append | Out-Null
 try {
     $admin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)

@@ -1,8 +1,8 @@
 #!/usr/bin/python3
 # Look for SAW2/SPM related constants in the Windows PEP driver: SAW base addresses (as 32-bit
 # literals), the downstream MSM8960 SPM sequences, and the downstream PMIC_DATA/PMIC_DLY values.
-import sys, struct
-F = sys.argv[1] if len(sys.argv) > 1 else "/mnt/c/Users/karls/Lumia925/re/win-power/QCpep8960.sys"
+import os, sys, struct
+F = sys.argv[1] if len(sys.argv) > 1 else os.path.join(os.path.dirname(os.path.abspath(__file__)), "win-power", "QCpep8960.sys")
 d = open(F, "rb").read()
 
 def find_all(pat):

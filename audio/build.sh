@@ -1,9 +1,10 @@
 #!/bin/sh
+REPO=${REPO:-$(cd "$(dirname "$0")/.." && pwd)}   # repo root, from this script's location
 # Build lumia-audio.ko (out of tree) in WSL and stage it plus the ALSA/ASoC core modules it needs into
-# /mnt/c/Users/karls/Lumia925/audio/out/ (flat list + load order in modules.order).
+# $REPO/audio/out/ (flat list + load order in modules.order).
 set -e
 K=/root/build/linux-7.3
-SRC=/mnt/c/Users/karls/Lumia925/audio
+SRC=$REPO/audio
 W=/root/lumia-audio
 OUT=$SRC/out
 MK="make -C $K ARCH=arm CROSS_COMPILE=arm-linux-gnueabihf-"

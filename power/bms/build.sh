@@ -1,7 +1,8 @@
 #!/bin/sh
+REPO=${REPO:-$(cd "$(dirname "$0")/../.." && pwd)}   # repo root, from this script's location
 set -e
 K=/root/build/linux-7.3
-SRC=/mnt/c/Users/karls/Lumia925/power/bms
+SRC=$REPO/power/bms
 W=/root/lumia-bms
 mkdir -p $W
 cp $SRC/lumia-bms.c $SRC/lumia-rpmvote.c $SRC/lumia-panel.c $W/
