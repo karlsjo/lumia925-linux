@@ -1,0 +1,57 @@
+#!/bin/sh
+# Lumia 925 headphone jack daemon (/usr/local/bin/lumia-jackd, started from /etc/local.d/start.sh).
+# Jack switch = PM8921 GPIO 38 (ACPI \_SB.MBGP pin 0xE5; gpiochip1 offset 37): 1 = nothing plugged,
+# 0 = plug inserted (user-verified 2026-12-02). UEFI leaves the pin disabled without pull, so it is
+# configured first through the pmpoke debug module (reg 0x150 + 37 = 0x175: VIN2, input, pull-up 1.5 uA,
+# normal function, enable). Then: wait for an edge (gpiomon, interrupt driven, no polling), debounce
+# 0.5 s (the contact bounces while the plug moves; ACPI uses 500 ms too), read the level and set the
+# ALSA enum "Output" on card Lumia925 (lumia-audio v5 switches the analog path, live while playing).
+# Log: /var/log/lumia-jackd.log. Disable: touch /etc/lumia-nojackd. State: /run/lumia-jack (0/1 plugged).
+[ -e /etc/lumia-nojackd ] && exit 0
+LOG=/var/log/lumia-jackd.log
+CHIP=gpiochip1
+LINE=37
+CARD=Lumia925
+log() { echo "$(date '+%F %T') $*" >> $LOG; }
+
+pin_setup() {
+    grep -q '^pmpoke ' /proc/modules || insmod /lib/modules/$(uname -r)/audio/pmpoke.ko 2>/dev/null
+    for v in 0x85 0x90 0xa2 0xc0 0xb4; do echo "0x175 $v" > /sys/kernel/debug/pmpoke; done
+}
+
+plugged() {     # prints 1 if a plug is inserted
+    case "$(gpioget -a -c $CHIP $LINE 2>/dev/null)" in
+        *=inactive) echo 1 ;;
+        *=active) echo 0 ;;
+        *) echo "" ;;
+    esac
+}
+
+apply() {       # $1 = 1 plugged / 0 not; retries until the sound card exists
+    out=Speaker; [ "$1" = 1 ] && out=Headphones
+    echo "$1" > /run/lumia-jack
+    i=0
+    until amixer -q -c $CARD cset name=Output $out 2>/dev/null; do
+        i=$((i + 1)); [ $i -ge 120 ] && { log "card $CARD not found, Output not set ($out)"; return; }
+        sleep 1
+    done
+    log "jack $([ "$1" = 1 ] && echo plugged || echo unplugged) -> Output $out"
+}
+
+mountpoint -q /sys/kernel/debug || mount -t debugfs none /sys/kernel/debug
+pin_setup
+sleep 0.2
+last=$(plugged)
+log "start, plugged=$last"
+apply "$last"
+while :; do
+    # re-check before waiting: an edge during apply/debounce would otherwise be missed
+    now=$(plugged)
+    if [ -n "$now" ] && [ "$now" != "$last" ]; then
+        last=$now
+        apply "$now"
+        continue
+    fi
+    gpiomon -c $CHIP -e both -n 1 $LINE > /dev/null 2>&1 || sleep 2
+    sleep 0.5
+done

@@ -1,6 +1,10 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
- * lumia-audio: Nokia Lumia 925 (MSM8960 + WCD9310 "Tabla" 2.0) speaker playback, first version.
+ * lumia-audio: Nokia Lumia 925 (MSM8960 + WCD9310 "Tabla" 2.0) speaker + headphone playback.
+ *
+ * v5 (2026-12-02): headphones: RX1/RX2 interpolators (same mono signal) -> charge pump -> HPHL/HPHR.
+ * ALSA enum "Output" (Speaker/Headphones) selects the analog path, switched live while playing; set by
+ * /usr/local/bin/lumia-jackd from the jack switch (PM8921 GPIO 38, 0 = plugged).
  *
  * Data path (no LPASS Q6 DSP involved):
  *   ALSA buffer --BAM system-mode pipe (apps EE1)--> MSM SLIMbus PGD port 17 --SLIMbus channel 138-->
@@ -93,6 +97,9 @@ static const struct tseq tabla_init[] = {
 	/* speaker routing (mixer state, harmless while powered down):
 	 * RX3 MIX1 INP1 = RX1, RX4 DSM MUX = DSM_INV (inverted RX3 -> LINEOUT3), RX3/RX4 at 48 kHz */
 	SU(0x386, 0x0f, 0x05), SU(0x2cd, 0x10, 0x10), SU(0x2c4, 0xe0, 0x60), SU(0x2cc, 0xe0, 0x60),
+	/* headphone routing (v5): RX1 MIX1 INP1 = RX1 and RX2 MIX1 INP1 = RX1 (same mono signal to both
+	 * ears), RX1/RX2 at 48 kHz */
+	SU(0x380, 0x0f, 0x05), SU(0x383, 0x0f, 0x05), SU(0x2b4, 0xe0, 0x60), SU(0x2bc, 0xe0, 0x60),
 };
 
 /* The codec power-up is split in two (2026-11-30): the Tabla SLIMbus RX port only stays alive (interface
@@ -112,10 +119,13 @@ static const struct tseq tabla_dig_on[] = {
 	/* RX4 (DSM inverter) + RX3 interpolator reset + clock */
 	SU(0x301, 0x08, 0x08), SU(0x301, 0x08, 0x00), SU(0x30d, 0x08, 0x08),
 	SU(0x301, 0x04, 0x04), SU(0x301, 0x04, 0x00), SU(0x30d, 0x04, 0x04),
+	/* RX1/RX2 interpolators for the headphones (kept running like RX3/RX4) */
+	SU(0x301, 0x01, 0x01), SU(0x301, 0x01, 0x00), SU(0x30d, 0x01, 0x01),
+	SU(0x301, 0x02, 0x02), SU(0x301, 0x02, 0x00), SU(0x30d, 0x02, 0x02),
 };
 
 static const struct tseq tabla_dig_off[] = {
-	SU(0x30d, 0x0c, 0x00),
+	SU(0x30d, 0x0f, 0x00),
 	/* MCLK off, clock block off, bandgap off */
 	SU(0x30f, 0x01, 0x00), SU(0x109, 0x04, 0x00), SD(50), SU(0x109, 0x02, 0x02),
 	SU(0x108, 0x05, 0x00), SD(50), SW(0x101, 0x50),
@@ -133,6 +143,26 @@ static const struct tseq tabla_ana_off[] = {
 	SU(0x1cf, 0xc0, 0x00), SU(0x1d7, 0xc0, 0x00),
 	SU(0x1a2, 0x80, 0x00),
 };
+
+/* headphones (v5): RX_BIAS -> charge pump (CP_EN + downstream POST_PMU) -> HPHL/HPHR DACs (enable + RX1/RX2
+ * switch) -> HPH PAs (CNP_EN, ramped by the CNP wave generator). Off in reverse, CP per downstream PRE_PMD. */
+static const struct tseq tabla_hph_on[] = {
+	SU(0x1a2, 0x80, 0x80),
+	SU(0x307, 0x10, 0x00), SU(0x192, 0x01, 0x01),
+	SU(0x30a, 0x01, 0x01), SU(0x327, 0x08, 0x08), SD(200), SU(0x194, 0x10, 0x00),
+	SU(0x1b1, 0xc0, 0xc0), SU(0x1b7, 0x40, 0x40), SU(0x1b7, 0x80, 0x80),
+	SU(0x1ab, 0x30, 0x30), SD(20000),
+};
+
+static const struct tseq tabla_hph_off[] = {
+	SU(0x1ab, 0x30, 0x00), SD(10000),
+	SU(0x1b1, 0xc0, 0x00), SU(0x1b7, 0xc0, 0x00),
+	SU(0x307, 0x10, 0x10), SD(20), SU(0x194, 0x08, 0x08), SU(0x194, 0x10, 0x10),
+	SU(0x327, 0x08, 0x00), SU(0x30a, 0x01, 0x00), SU(0x194, 0x08, 0x00), SU(0x192, 0x01, 0x00),
+	SU(0x1a2, 0x80, 0x00),
+};
+
+enum { OUT_SPEAKER, OUT_HEADPHONES };
 
 /* ------------------------------------------------------------------------------------------------ */
 
@@ -159,6 +189,8 @@ struct lumia_audio {
 	bool chan_active;
 	bool path_on;
 	bool dig_on;		/* codec clocks + RX interpolators running (stay on with the channel) */
+	int output;		/* OUT_SPEAKER / OUT_HEADPHONES ("Output" control, set by lumia-jackd) */
+	int path_output;	/* output whose analog path is on while path_on */
 	u32 wofs, rofs;
 	unsigned int periods, period_bytes, next_queue, done;
 };
@@ -597,9 +629,61 @@ static int tabla_c_write(struct snd_soc_component *c, unsigned int reg, unsigned
 static const DECLARE_TLV_DB_SCALE(digital_gain, -8400, 100, 0);
 static const DECLARE_TLV_DB_SCALE(line_gain, -1800, 150, 0);	/* 1.5 dB/step is a guess */
 
+static void path_on(struct lumia_audio *la, int out)
+{
+	if (out == OUT_HEADPHONES) {
+		tabla_run(la, tabla_hph_on, ARRAY_SIZE(tabla_hph_on));
+	} else {
+		tabla_run(la, tabla_ana_on, ARRAY_SIZE(tabla_ana_on));
+		spk_amp(la, true);
+	}
+	la->path_output = out;
+}
+
+static void path_off(struct lumia_audio *la)
+{
+	if (la->path_output == OUT_HEADPHONES) {
+		tabla_run(la, tabla_hph_off, ARRAY_SIZE(tabla_hph_off));
+	} else {
+		spk_amp(la, false);
+		tabla_run(la, tabla_ana_off, ARRAY_SIZE(tabla_ana_off));
+	}
+}
+
+static const char * const output_text[] = { "Speaker", "Headphones" };
+static SOC_ENUM_SINGLE_EXT_DECL(output_enum, output_text);
+
+static int output_get(struct snd_kcontrol *kc, struct snd_ctl_elem_value *uc)
+{
+	uc->value.enumerated.item[0] = la_priv->output;
+	return 0;
+}
+
+/* switches the analog path at once when a stream is playing (jack plugged/unplugged mid-song) */
+static int output_put(struct snd_kcontrol *kc, struct snd_ctl_elem_value *uc)
+{
+	struct lumia_audio *la = la_priv;
+	int out = uc->value.enumerated.item[0];
+
+	if (out > OUT_HEADPHONES)
+		return -EINVAL;
+	if (out == la->output)
+		return 0;
+	la->output = out;
+	if (la->path_on && la->path_output != out) {
+		path_off(la);
+		path_on(la, out);
+	}
+	dev_info(&la->pdev->dev, "output: %s\n", output_text[out]);
+	return 1;
+}
+
 static const struct snd_kcontrol_new tabla_controls[] = {
 	SOC_SINGLE_S8_TLV("Speaker Digital Volume", 0x2c7, -84, 40, digital_gain),
 	SOC_DOUBLE_R_TLV("Speaker Volume", 0x1cd, 0x1d5, 0, 12, 1, line_gain),
+	SOC_DOUBLE_R_S_TLV("Headphone Digital Volume", 0x2b7, 0x2bf, 0, -84, 40, 7, 0, digital_gain),
+	SOC_DOUBLE_R_TLV("Headphone Volume", 0x1ae, 0x1b4, 0, 12, 1, line_gain),
+	SOC_ENUM_EXT("Output", output_enum, output_get, output_put),
 };
 
 static int tabla_c_probe(struct snd_soc_component *c)
@@ -614,6 +698,11 @@ static int tabla_c_probe(struct snd_soc_component *c)
 	tabla_wr(la_priv, 0x2cf, 0xee);
 	snd_soc_component_update_bits(c, 0x1cd, 0x0f, 10);
 	snd_soc_component_update_bits(c, 0x1d5, 0x0f, 10);
+	/* headphones: start VERY quiet (ears!): digital -40 dB, HPH gain step 12 (quietest) */
+	tabla_wr(la_priv, 0x2b7, 0xd8);		/* -40 dB */
+	tabla_wr(la_priv, 0x2bf, 0xd8);
+	snd_soc_component_update_bits(c, 0x1ae, 0x0f, 12);
+	snd_soc_component_update_bits(c, 0x1b4, 0x0f, 12);
 	return 0;
 }
 
@@ -621,7 +710,7 @@ static int tabla_c_probe(struct snd_soc_component *c)
  * port only connects reliably while the codec clocks run, so digital first, then the channel. */
 static int lumia_dig_chan_up(struct lumia_audio *la)
 {
-	int vol, ret;
+	int vol, hvl, hvr, ret;
 
 	if (la->chan_active && la->dig_on &&
 	    slim_readb(la->tabla_intf, TABLA_REG(0x80 + TABLA_RX_PORT)) == 0x21)
@@ -635,12 +724,18 @@ static int lumia_dig_chan_up(struct lumia_audio *la)
 		/* the interpolator volume must be re-applied once its clock runs (downstream POST_PMU) */
 		mutex_lock(&la->io_lock);
 		vol = tabla_rd(la, 0x2c7);
+		hvl = tabla_rd(la, 0x2b7);
+		hvr = tabla_rd(la, 0x2bf);
 		mutex_unlock(&la->io_lock);
 		ret = tabla_run(la, tabla_dig_on, ARRAY_SIZE(tabla_dig_on));
 		if (ret)
 			return ret;
 		if (vol >= 0)
 			tabla_wr(la, 0x2c7, vol);
+		if (hvl >= 0)
+			tabla_wr(la, 0x2b7, hvl);
+		if (hvr >= 0)
+			tabla_wr(la, 0x2bf, hvr);
 		la->dig_on = true;
 	}
 	pgd_port_enable(la, true);
@@ -672,10 +767,7 @@ static int tabla_dai_prepare(struct snd_pcm_substream *ss, struct snd_soc_dai *d
 	ret = lumia_dig_chan_up(la);
 	if (ret)
 		return ret;
-	ret = tabla_run(la, tabla_ana_on, ARRAY_SIZE(tabla_ana_on));
-	if (ret)
-		return ret;
-	spk_amp(la, true);
+	path_on(la, la->output);
 	la->path_on = true;
 	return 0;
 }
@@ -690,8 +782,7 @@ static int tabla_dai_hw_free(struct snd_pcm_substream *ss, struct snd_soc_dai *d
 
 	if (!la->path_on)
 		return 0;
-	spk_amp(la, false);
-	tabla_run(la, tabla_ana_off, ARRAY_SIZE(tabla_ana_off));
+	path_off(la);
 	la->path_on = false;
 	return 0;
 }
@@ -763,7 +854,8 @@ static int find_msm_pgd(struct device *dev, void *data)
 static int lumia_dbg_show(struct seq_file *s, void *unused)
 {
 	static const u16 cregs[] = { 0x080, 0x088, 0x101, 0x108, 0x109, 0x1a2, 0x1ca, 0x1cd, 0x1cf, 0x1d5,
-				     0x1d7, 0x2c4, 0x2c5, 0x2c7, 0x2cd, 0x301, 0x30d, 0x30f, 0x386, 0x3ae };
+				     0x1d7, 0x2c4, 0x2c5, 0x2c7, 0x2cd, 0x301, 0x30d, 0x30f, 0x386, 0x3ae,
+				     0x192, 0x194, 0x1ab, 0x1ae, 0x1b1, 0x1b3, 0x1b4, 0x1b7, 0x1b9, 0x2b7, 0x2bf, 0x380, 0x383 };
 	static const u16 iregs[] = { 0x034, 0x035, 0x036, 0x04a, 0x06a, 0x08a, 0x1a8 };
 	struct lumia_audio *la = la_priv;
 	int i;
@@ -785,6 +877,7 @@ static int lumia_dbg_show(struct seq_file *s, void *unused)
 		   chan_failures, chan_last_state & 0xff);
 	seq_printf(s, "path_on %d chan_active %d running %d done %u periods %u period_bytes %u\n",
 		   la->path_on, la->chan_active, la->running, la->done, la->periods, la->period_bytes);
+	seq_printf(s, "output %s path_output %s\n", output_text[la->output], output_text[la->path_output]);
 	return 0;
 }
 DEFINE_SHOW_ATTRIBUTE(lumia_dbg);
@@ -929,8 +1022,7 @@ static void lumia_pdev_remove(struct platform_device *pdev)
 	snd_soc_unregister_card(&lumia_card);
 	hrtimer_cancel(&la->timer);
 	if (la->path_on) {
-		spk_amp(la, false);
-		tabla_run(la, tabla_ana_off, ARRAY_SIZE(tabla_ana_off));
+		path_off(la);
 		la->path_on = false;
 	}
 	lumia_dig_chan_down(la);

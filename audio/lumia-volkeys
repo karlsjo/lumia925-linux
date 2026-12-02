@@ -1,18 +1,24 @@
 #!/usr/bin/env python3
 # Volume keys for the Lumia 925 (/usr/local/bin/lumia-volkeys, started from /etc/local.d/start.sh).
 # Input: gpio-keys (DT node /gpio-keys: PM8921 GPIO 8 = KEY_VOLUMEUP, GPIO 6 = KEY_VOLUMEDOWN, autorepeat).
-# Each press/repeat moves ALSA "Speaker Digital" (card Lumia925, raw 0..124 = -84..+40 dB, 1 dB steps)
-# by STEP_DB between MIN_DB and MAX_DB; one step below MIN_DB mutes (raw 0). The level is saved in
-# STATE and restored whenever the sound card (re)appears. Log: /var/log/lumia-volkeys.log
-import os, subprocess, time
+# Each press/repeat moves the digital volume of the ACTIVE output (ALSA enum "Output", set by
+# lumia-jackd): "Speaker Digital" or "Headphone Digital" (card Lumia925, raw 0..124 = -84..+40 dB,
+# 1 dB steps) by STEP_DB between MIN_DB and that output's max; one step below MIN_DB mutes (raw 0).
+# Each output's level is saved in its own state file and restored whenever the card (re)appears.
+# Log: /var/log/lumia-volkeys.log
+import os, select, subprocess, time
 import evdev
 from evdev import ecodes
 
 CARD = "Lumia925"
-CTL = "Speaker Digital"
-STEP_DB, MIN_DB, MAX_DB = 3, -60, 0
-STATE = "/var/lib/lumia-volume"
+STEP_DB, MIN_DB = 3, -60
 RAW0 = 84                      # raw value for 0 dB
+# output -> (control, state file, max dB, default raw when there is no state file yet)
+# headphones: max -12 dB until the real levels are known (ears); default -40 dB (= driver default)
+OUTPUTS = {
+    "Speaker": ("Speaker Digital", "/var/lib/lumia-volume", 0, None),
+    "Headphones": ("Headphone Digital", "/var/lib/lumia-volume-hp", -12, RAW0 - 40),
+}
 
 
 def log(msg):
@@ -27,42 +33,59 @@ def card_present():
         return False
 
 
-def get_raw():
-    out = subprocess.run(["amixer", "-c", CARD, "sget", CTL], capture_output=True, text=True).stdout
-    for line in out.splitlines():
-        if line.strip().startswith("Mono:"):
-            return int(line.split()[1])
+def amixer(*args):
+    return subprocess.run(["amixer", "-c", CARD, *args], capture_output=True, text=True)
+
+
+def active_output():
+    for line in amixer("sget", "Output").stdout.splitlines():
+        if line.strip().startswith("Item0:"):
+            name = line.split("'")[1]
+            if name in OUTPUTS:
+                return name
+    return "Speaker"           # driver without an "Output" control
+
+
+def get_raw(ctl):
+    for line in amixer("sget", ctl).stdout.splitlines():
+        t = line.strip()
+        if t.startswith("Mono:") or t.startswith("Front Left:"):
+            return int(t.split(":")[1].split()[0])
     return None
 
 
-def set_raw(raw):
-    subprocess.run(["amixer", "-q", "-c", CARD, "sset", CTL, str(raw)])
+def set_raw(output, raw):
+    ctl, state, _, _ = OUTPUTS[output]
+    amixer("-q", "sset", ctl, str(raw))
     try:
-        os.makedirs(os.path.dirname(STATE), exist_ok=True)
-        with open(STATE, "w") as f:
-            f.write(f"{raw}\n")
+        os.makedirs(os.path.dirname(state), exist_ok=True)
+        with open(state, "w") as f:
+            f.write("%d\n" % raw)
     except OSError:
         pass
 
 
-def step(raw, up):
+def step(raw, up, max_db):
     db = raw - RAW0
     if raw == 0:                       # muted
         return RAW0 + MIN_DB if up else 0
     if up:
-        return RAW0 + min(MAX_DB, db + STEP_DB)
-    return 0 if db - STEP_DB < MIN_DB else RAW0 + db - STEP_DB
+        return RAW0 + min(max_db, db + STEP_DB)
+    return 0 if db - STEP_DB < MIN_DB else RAW0 + min(max_db, db - STEP_DB)
 
 
 def restore():
-    try:
-        raw = int(open(STATE).read())
-    except (OSError, ValueError):
-        return
-    if raw != 0:
-        raw = max(RAW0 + MIN_DB, min(RAW0 + MAX_DB, raw))
-    subprocess.run(["amixer", "-q", "-c", CARD, "sset", CTL, str(raw)])
-    log(f"restored {CTL} raw {raw}")
+    for ctl, state, max_db, default in OUTPUTS.values():
+        try:
+            raw = int(open(state).read())
+        except (OSError, ValueError):
+            raw = default
+        if raw is None:
+            continue
+        if raw != 0:
+            raw = max(RAW0 + MIN_DB, min(RAW0 + max_db, raw))
+        if amixer("-q", "sset", ctl, str(raw)).returncode == 0:
+            log(f"restored {ctl} raw {raw}")
 
 
 def find_device():
@@ -93,19 +116,21 @@ def main():
             continue
         if r is None:
             # block until an event (or check the card again after 5 s)
-            import select
             select.select([dev.fd], [], [], 5)
             continue
         if r.type != ecodes.EV_KEY or r.value == 0 or r.code not in (ecodes.KEY_VOLUMEUP, ecodes.KEY_VOLUMEDOWN):
             continue
-        raw = get_raw()
+        output = active_output()
+        ctl, _, max_db, _ = OUTPUTS[output]
+        raw = get_raw(ctl)
         if raw is None:
             continue
-        new = step(raw, r.code == ecodes.KEY_VOLUMEUP)
+        new = step(raw, r.code == ecodes.KEY_VOLUMEUP, max_db)
         if new != raw:
-            set_raw(new)
+            set_raw(output, new)
         if r.value == 1:
-            log(f"{'up' if r.code == ecodes.KEY_VOLUMEUP else 'down'}: raw {raw} -> {new} ({'mute' if new == 0 else str(new - RAW0) + ' dB'})")
+            log(f"{output} {'up' if r.code == ecodes.KEY_VOLUMEUP else 'down'}: raw {raw} -> {new} "
+                f"({'mute' if new == 0 else str(new - RAW0) + ' dB'})")
 
 
 if __name__ == "__main__":
