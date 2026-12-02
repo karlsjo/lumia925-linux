@@ -361,9 +361,16 @@ class App(Gtk.Window):
             name = it.get("Name", "?")
             if it.get("Type") == "Audio" and it.get("IndexNumber"):
                 name = "%d. %s" % (it["IndexNumber"], name)
-            l1 = Gtk.Label(label=("📁 " if it.get("IsFolder") else "") + name, xalign=0)
+            l1 = Gtk.Label(label=name, xalign=0)
             l1.set_ellipsize(Pango.EllipsizeMode.END)
-            v.pack_start(l1, False, False, 0)
+            if it.get("IsFolder"):
+                # themed icon (Adwaita) instead of the 📁 emoji: no emoji font installed -> hex box
+                top = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+                top.pack_start(Gtk.Image.new_from_icon_name("folder", Gtk.IconSize.DND), False, False, 0)
+                top.pack_start(l1, True, True, 0)
+                v.pack_start(top, False, False, 0)
+            else:
+                v.pack_start(l1, False, False, 0)
             sub = " · ".join(x for x in (str(it.get("ProductionYear") or ""), ticks_to_min(it.get("RunTimeTicks")),
                                          it.get("Type") if it.get("IsFolder") else "") if x)
             if sub:
