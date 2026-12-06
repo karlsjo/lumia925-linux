@@ -415,8 +415,14 @@ static void scan(void *d) {
     lui_timeout_add(3500, collect, NULL);
 }
 
+/* Scanning only when asked ("Sök igen") or while not connected: with the 2012 Riva firmware a scan
+ * while associated often fails (hal_start_scan err=5), and the firmware is fragile enough already. */
+static void scan_if_disconnected(void) {
+    if (have_wpa && !current && !conn.active) scan(NULL);
+}
+
 static int periodic_scan(void *d) {
-    if (!conn.active) scan(NULL);
+    scan_if_disconnected();
     return 1;
 }
 
@@ -667,7 +673,8 @@ static int on_key(unsigned long ks) {
 static void on_usr1(void *d) {
     show_list();
     lui_present();
-    scan(NULL);
+    collect(NULL);             /* the last scan results wpa_supplicant has */
+    scan_if_disconnected();
 }
 
 /* ------------------------------------------------------------------ drawing */
@@ -850,7 +857,8 @@ int main(int argc, char **argv) {
     lui_set_key_handler(on_key);
     lui_on_signal(SIGUSR1, on_usr1, NULL);
     refresh();
-    scan(NULL);
+    collect(NULL);             /* show the last scan results right away, without a new scan */
+    scan_if_disconnected();
     lui_timeout_add(2000, tick, NULL);
     lui_timeout_add(15000, periodic_scan, NULL);
     lui_run();

@@ -5,6 +5,7 @@
 #   lumia-wifi-up up       (re)start wpa_supplicant + DHCP on wlan0, unless Wi-Fi is switched off
 #   lumia-wifi-up on|off   switch Wi-Fi on/off (off survives reboot: /etc/lumia-wifi-off)
 #   lumia-wifi-up dhcp     get a new address (after switching network)
+#   lumia-wifi-up suspend|resume   Wi-Fi down before / up after a suspend (lumia-powerkey)
 # Saved networks: /etc/wpa_supplicant/lumia.conf (written by wpa_supplicant itself, update_config=1).
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 CONF=/etc/wpa_supplicant/lumia.conf
@@ -54,11 +55,40 @@ dhcp() {
     fi
 }
 
+# Around suspend (called by lumia-powerkey): the Riva firmware sometimes stopped answering across a
+# suspend/resume ("wcn36xx: No SMD response ... in 10000ms") and the whole phone was reset 2 s later
+# (2026-12-06 21:22). So the interface goes down (firmware stopped cleanly) before suspending and comes
+# back up after waking; wpa_supplicant reconnects by itself, then DHCP gets the address/route back.
+SUSP=/run/lumia-wifi-suspended
+suspend_wifi() {
+    [ -e $OFF ] && return 0
+    ip link show $IF 2>/dev/null | grep -q "state UP\|,UP" || return 0
+    touch $SUSP
+    ip link set $IF down
+}
+
+resume_wifi() {
+    [ -e $SUSP ] || return 0
+    rm -f $SUSP
+    [ -e $OFF ] && return 0
+    iw dev $IF set power_save off 2>/dev/null     # must be off before associating (see up())
+    ip link set $IF up
+    iw dev $IF set power_save off 2>/dev/null
+    # wait for wpa_supplicant to reconnect (up to 30 s), then renew the lease (the route went with the link)
+    for i in $(seq 1 30); do
+        [ -e $SUSP ] && return 0                   # suspended again meanwhile
+        wpa_cli -i $IF status 2>/dev/null | grep -q "^wpa_state=COMPLETED" && { dhcp; return 0; }
+        sleep 1
+    done
+}
+
 case $1 in
     import) import ;;
     up) up ;;
     on) rm -f $OFF; up ;;
     off) touch $OFF; killall wpa_supplicant udhcpc 2>/dev/null; ip addr flush dev $IF 2>/dev/null; ip link set $IF down ;;
     dhcp) dhcp ;;
-    *) echo "usage: $0 import|up|on|off|dhcp" >&2; exit 1 ;;
+    suspend) suspend_wifi ;;
+    resume) resume_wifi ;;
+    *) echo "usage: $0 import|up|on|off|dhcp|suspend|resume" >&2; exit 1 ;;
 esac

@@ -167,19 +167,49 @@ static void set_screen(int off) {
     logf_("screen %s", off ? "off" : "on");
 }
 
+/* start argv without waiting (double fork: no zombie, own session) */
+static void run_detached(char *const argv[]) {
+    pid_t pid = fork();
+    if (pid == 0) {
+        if (fork() == 0) {
+            setsid();
+            int n = open("/dev/null", O_RDWR);
+            if (n >= 0) { dup2(n, 0); dup2(n, 1); dup2(n, 2); }
+            sigset_t s;
+            sigemptyset(&s);
+            sigprocmask(SIG_SETMASK, &s, NULL);
+            signal(SIGUSR1, SIG_DFL);
+            signal(SIGUSR2, SIG_DFL);
+            execvp(argv[0], argv);
+            _exit(127);
+        }
+        _exit(0);
+    }
+    if (pid > 0) while (waitpid(pid, NULL, 0) < 0 && errno == EINTR) {}
+}
+
+/* Wi-Fi goes down before a suspend and comes back after: the Riva firmware sometimes stopped answering
+ * across suspend/resume and the whole phone was reset 2 s after waking (2026-12-06). */
+#define WIFI_HELPER "/usr/local/sbin/lumia-wifi-up"
+
 /* suspend to RAM (blocks until woken). Returns 1 if the kernel suspended. */
 static int suspend_now(void) {
     if (exists("/etc/lumia-nosuspend")) return 0;
     sleep(SUSPEND_DELAY_S);
+    char *down[] = {WIFI_HELPER, "suspend", NULL};
+    char *up[] = {WIFI_HELPER, "resume", NULL};
+    run(down, NULL);
     logf_("suspend");
     int fd = open("/sys/power/state", O_WRONLY);
     if (fd < 0 || write(fd, "mem", 3) < 0) {
         logf_("suspend failed: %s", strerror(errno));
         if (fd >= 0) close(fd);
+        run_detached(up);
         return 0;
     }
     close(fd);
     logf_("resumed");
+    run_detached(up);          /* reconnects in the background (wpa_supplicant + DHCP, a few seconds) */
     return 1;
 }
 
