@@ -415,6 +415,7 @@ static pid_t mpv_pid;
 static GPtrArray *music_titles;
 static int np_visible;
 static char *np_line, *np_time;
+static int np_paused;          /* the pause button shows "play" while paused */
 
 /* one request over the IPC socket; returns the reply's "data" as a JsonNode (caller unrefs) or NULL */
 static JsonNode *mpv(const char *cmd_json) {
@@ -725,6 +726,7 @@ static void play_music(GPtrArray *tracks, guint start) {
     player_play(urls, 0, NULL);
     g_ptr_array_unref(urls);
     np_visible = 1;
+    np_paused = 0;
     g_free(np_line); np_line = g_strdup(music_titles->len ? g_ptr_array_index(music_titles, 0) : "");
     g_free(np_time); np_time = g_strdup("");
     lui_redraw();
@@ -767,7 +769,11 @@ static void on_item(void *d) {
 }
 
 static void np_prev(void *d) { mpv_cmd("[\"playlist-prev\"]"); }
-static void np_pause(void *d) { mpv_cmd("[\"cycle\", \"pause\"]"); }
+static void np_pause(void *d) {
+    mpv_cmd("[\"cycle\", \"pause\"]");
+    np_paused = !np_paused;     /* icon flips at once; update_np confirms it from mpv every second */
+    lui_redraw();
+}
 static void np_next(void *d) { mpv_cmd("[\"playlist-next\"]"); }
 static void np_stop(void *d) { player_stop(); }
 
@@ -794,6 +800,7 @@ static int update_np(void *d) {
     double tt = num(t, &okt), dd = num(dur, &okd);
     int is_paused = paused && JSON_NODE_HOLDS_VALUE(paused) && json_node_get_value_type(paused) == G_TYPE_BOOLEAN &&
                     json_node_get_boolean(paused);
+    if (paused && JSON_NODE_HOLDS_VALUE(paused)) np_paused = is_paused;   /* keep the last state if mpv did not answer */
     if (okp && music_titles && p >= 0 && p < (int)music_titles->len) {
         g_free(np_line);
         np_line = g_strdup_printf("%s %s", is_paused ? "⏸" : "♪", (char *)g_ptr_array_index(music_titles, p));
@@ -865,7 +872,8 @@ static double draw_np(cairo_t *cr, int w, int h) {
     lui_text(cr, 16, y + 8 + h1, w - 32, 0, np_time ? np_time : "", PT_SUB, C_SUB, 0);
     /* keep clear of Onboard's keyboard icon (bottom right corner) */
     double bw = (w - 84 - 8 - 3 * 6) / 4.0, by = y + 8 + h1 + h2 + 4;
-    static const char *icons[] = {"media-skip-backward-symbolic", "media-playback-pause-symbolic",
+    const char *icons[] = {"media-skip-backward-symbolic",
+                           np_paused ? "media-playback-start-symbolic" : "media-playback-pause-symbolic",
                                   "media-skip-forward-symbolic", "media-playback-stop-symbolic"};
     lui_cb cbs[] = {np_prev, np_pause, np_next, np_stop};
     for (int i = 0; i < 4; i++) {
