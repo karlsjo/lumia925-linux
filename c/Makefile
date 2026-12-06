@@ -3,7 +3,7 @@
 # GUI apps use lumia-ui (lui.c): Xlib + XInput2 + Cairo + Pango + librsvg, no GTK (fast start).
 CFLAGS ?= -O2 -Wall -Wno-unused-parameter
 PREFIX ?= /usr/local
-LUI_PKGS = x11 xi cairo-xlib pangocairo librsvg-2.0 gio-2.0
+LUI_PKGS = x11 xi cairo-xlib pangocairo librsvg-2.0 gio-2.0 gdk-pixbuf-2.0
 LUI_CFLAGS = $(shell pkg-config --cflags $(LUI_PKGS))
 LUI_LIBS = $(shell pkg-config --libs $(LUI_PKGS))
 

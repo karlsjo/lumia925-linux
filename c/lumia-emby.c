@@ -172,13 +172,15 @@ static char *urlenc(const char *s) {
 /* ------------------------------------------------------------------ items */
 typedef struct {
     char *id, *name, *type, *media_type, *sort_name;
-    int is_folder, has_index, index, parent_index, year;
+    char *image_tag;              /* ImageTags.Primary: the item has a picture (photo, poster, cover) */
+    int is_folder, has_index, index, parent_index, year, is_photo;
     gint64 ticks;
 } Item;
 
 static void item_free(gpointer p) {
     Item *i = p;
     g_free(i->id); g_free(i->name); g_free(i->type); g_free(i->media_type); g_free(i->sort_name);
+    g_free(i->image_tag);
     g_free(i);
 }
 
@@ -207,6 +209,10 @@ static Item *item_from(JsonObject *o) {
     i->parent_index = oint(o, "ParentIndexNumber", NULL);
     i->year = oint(o, "ProductionYear", NULL);
     i->ticks = oint(o, "RunTimeTicks", NULL);
+    i->is_photo = !strcmp(i->type, "Photo");
+    JsonNode *tags = json_object_get_member(o, "ImageTags");
+    if (tags && JSON_NODE_HOLDS_OBJECT(tags) && ostr(json_node_get_object(tags), "Primary"))
+        i->image_tag = g_strdup(ostr(json_node_get_object(tags), "Primary"));
     return i;
 }
 
@@ -511,7 +517,7 @@ static void player_play(GPtrArray *urls, int video, const char *title) {
 }
 
 /* ------------------------------------------------------------------ UI state */
-enum { PAGE_LOGIN, PAGE_LIST, PAGE_BUSY, PAGE_ERROR };
+enum { PAGE_LOGIN, PAGE_LIST, PAGE_BUSY, PAGE_ERROR, PAGE_PHOTO };
 static int page;
 static char *title;
 static char *error_text;
@@ -624,6 +630,211 @@ static void job_done(void *d) {
         break;
     }
     job_free(j);
+}
+
+/* ------------------------------------------------------------------ images (thumbnails + photo viewer) */
+/* The server scales: a full-screen photo is ~15 KB, an 80 px thumbnail ~2 KB. Downloads run in a pool of
+ * two threads, newest request first; thumbnails that scrolled away long ago are skipped. */
+#define THUMB 80
+typedef struct { char *key, *url; int seq, thumb; cairo_surface_t *img; int stale, failed; } ImgJob;
+static GHashTable *img_cache;     /* key -> cairo_surface_t* (NULL = failed); key present = done */
+static GHashTable *img_pending;   /* key -> 1 while downloading */
+static GThreadPool *img_pool;
+static gint img_seq;
+
+static size_t on_bytes(char *p, size_t sz, size_t n, void *ud) {
+    g_byte_array_append(ud, (guint8 *)p, sz * n);
+    return sz * n;
+}
+
+static void img_done(void *d);
+
+static void img_work(gpointer data, gpointer ud) {
+    ImgJob *j = data;
+    if (j->thumb && g_atomic_int_get(&img_seq) - j->seq > 60) {   /* scrolled past long ago */
+        j->stale = 1;
+        lui_post(img_done, j);
+        return;
+    }
+    CURL *c = curl_easy_init();
+    GByteArray *buf = g_byte_array_new();
+    long status = 0;
+    if (c) {
+        curl_easy_setopt(c, CURLOPT_URL, j->url);
+        curl_easy_setopt(c, CURLOPT_TIMEOUT, 30L);
+        curl_easy_setopt(c, CURLOPT_CONNECTTIMEOUT, 10L);
+        curl_easy_setopt(c, CURLOPT_NOSIGNAL, 1L);
+        curl_easy_setopt(c, CURLOPT_FOLLOWLOCATION, 1L);
+        curl_easy_setopt(c, CURLOPT_WRITEFUNCTION, on_bytes);
+        curl_easy_setopt(c, CURLOPT_WRITEDATA, buf);
+        if (curl_easy_perform(c) == CURLE_OK) curl_easy_getinfo(c, CURLINFO_RESPONSE_CODE, &status);
+        curl_easy_cleanup(c);
+    }
+    if (status == 200 && buf->len) j->img = lui_image_from_data(buf->data, buf->len);
+    j->failed = !j->img;
+    g_byte_array_unref(buf);
+    lui_post(img_done, j);
+}
+
+static void img_done(void *d) {
+    ImgJob *j = d;
+    g_hash_table_remove(img_pending, j->key);
+    if (!j->stale) {
+        if (j->thumb && g_hash_table_size(img_cache) > 400) g_hash_table_remove_all(img_cache);   /* ~10 MB max */
+        g_hash_table_replace(img_cache, g_strdup(j->key), j->img);
+        lui_redraw();
+    }
+    g_free(j->key); g_free(j->url);
+    g_free(j);
+}
+
+static gint img_newest_first(gconstpointer a, gconstpointer b, gpointer ud) {
+    return ((const ImgJob *)b)->seq - ((const ImgJob *)a)->seq;
+}
+
+static char *img_url(Item *it, int w, int h, int quality) {
+    char *base = g_strdup(server);
+    while (*base && base[strlen(base) - 1] == '/') base[strlen(base) - 1] = 0;
+    char *e_tok = urlenc(token), *e_tag = urlenc(it->image_tag ? it->image_tag : "");
+    char *u = g_strdup_printf("%s/Items/%s/Images/Primary?maxWidth=%d&maxHeight=%d&quality=%d&tag=%s&api_key=%s",
+                              base, it->id, w, h, quality, e_tag, e_tok);
+    g_free(base); g_free(e_tok); g_free(e_tag);
+    return u;
+}
+
+/* the image if it is here; otherwise start the download and return NULL. *failed: tried and failed */
+static cairo_surface_t *img_get(Item *it, int thumb, int w, int h, int *failed) {
+    char *key = thumb ? g_strdup_printf("t:%s", it->id) : g_strdup_printf("f:%s:%dx%d", it->id, w, h);
+    cairo_surface_t *s = NULL;
+    if (failed) *failed = 0;
+    if (g_hash_table_lookup_extended(img_cache, key, NULL, (gpointer *)&s)) {
+        if (!s && failed) *failed = 1;
+        g_free(key);
+        return s;
+    }
+    if (!g_hash_table_contains(img_pending, key) && it->image_tag && token && server) {
+        ImgJob *j = g_new0(ImgJob, 1);
+        j->key = g_strdup(key);
+        j->url = img_url(it, w, h, thumb ? 70 : 85);
+        j->thumb = thumb;
+        j->seq = g_atomic_int_add(&img_seq, 1) + 1;
+        g_hash_table_add(img_pending, g_strdup(key));
+        g_thread_pool_push(img_pool, j, NULL);
+    } else if (!it->image_tag && failed) {
+        *failed = 1;
+    }
+    g_free(key);
+    return NULL;
+}
+
+/* ---- photo viewer: full screen, swipe or tap the left/right third to change, tap the middle for the bar */
+static GPtrArray *photos;          /* Item* of the current list (owned by items) */
+static int photo_idx, photo_bar = 1;
+static double swipe_acc;
+static gint64 swipe_last, swipe_lock_until;
+
+static void drop_full_images(void) {
+    /* keep only the shown photo and its neighbours (a full-screen image is ~3.5 MB decoded) */
+    GHashTableIter iter;
+    gpointer k, v;
+    g_hash_table_iter_init(&iter, img_cache);
+    while (g_hash_table_iter_next(&iter, &k, &v)) {
+        if (strncmp(k, "f:", 2)) continue;
+        int keep = 0;
+        for (int d = -1; d <= 1; d++) {
+            int i = photo_idx + d;
+            if (i < 0 || i >= (int)photos->len) continue;
+            Item *it = g_ptr_array_index(photos, i);
+            if (!strncmp((char *)k + 2, it->id, strlen(it->id)) && ((char *)k)[2 + strlen(it->id)] == ':') keep = 1;
+        }
+        if (!keep) g_hash_table_iter_remove(&iter);
+    }
+}
+
+static void photo_go(int d) {
+    if (!photos || !photos->len) return;
+    int n = photo_idx + d;
+    if (n < 0 || n >= (int)photos->len) return;
+    photo_idx = n;
+    drop_full_images();
+    lui_redraw();
+}
+
+static void photo_prev(void *d) { photo_go(-1); }
+static void photo_next(void *d) { photo_go(1); }
+static void photo_toggle_bar(void *d) { photo_bar = !photo_bar; lui_redraw(); }
+
+static void open_photo(Item *it) {
+    if (photos) g_ptr_array_free(photos, TRUE);
+    photos = g_ptr_array_new();
+    for (guint i = 0; i < items->len; i++) {
+        Item *x = g_ptr_array_index(items, i);
+        if (x->is_photo) {
+            if (x == it) photo_idx = photos->len;
+            g_ptr_array_add(photos, x);
+        }
+    }
+    photo_bar = 1;
+    swipe_acc = 0;
+    page = PAGE_PHOTO;
+    lui_redraw();
+}
+
+static void close_photo(void *d) {
+    page = PAGE_LIST;
+    g_hash_table_remove_all(img_cache);       /* frees the big images (thumbnails come back as needed) */
+    lui_redraw();
+}
+
+/* one-finger sideways swipe (horizontal scroll from lumia-touchd): dx < 0 = finger moved right */
+static void on_hscroll(double dx) {
+    if (page != PAGE_PHOTO) return;
+    gint64 now = g_get_monotonic_time();
+    if (now < swipe_lock_until) {             /* the rest of the swipe / its fling */
+        swipe_lock_until = now + 250000;
+        return;
+    }
+    if (now - swipe_last > 300000) swipe_acc = 0;
+    swipe_last = now;
+    swipe_acc += dx;
+    if (swipe_acc <= -120 || swipe_acc >= 120) {
+        photo_go(swipe_acc < 0 ? -1 : 1);
+        swipe_acc = 0;
+        swipe_lock_until = now + 400000;
+    }
+}
+
+static void draw_photo(cairo_t *cr, int w, int h) {
+    lui_rect(cr, 0, 0, w, h, 0x000000);
+    if (!photos || !photos->len) return;
+    Item *it = g_ptr_array_index(photos, photo_idx);
+    int failed;
+    cairo_surface_t *img = img_get(it, 0, w, h, &failed);
+    for (int d = -1; d <= 1; d += 2)          /* prefetch the neighbours */
+        if (photo_idx + d >= 0 && photo_idx + d < (int)photos->len)
+            img_get(g_ptr_array_index(photos, photo_idx + d), 0, w, h, NULL);
+    if (img) lui_image_fit(cr, img, 0, 0, w, h);
+    else lui_text(cr, 0, 0, w, h, failed ? "Kunde inte visa bilden" : "Hämtar…", PT, failed ? C_ERR : C_SUB, LUI_CENTER | LUI_VCENTER);
+    /* tap zones: left third = previous, right third = next, middle = show/hide the bar */
+    lui_hit(0, 0, w * 0.3, h, photo_prev, NULL);
+    lui_hit(w * 0.7, 0, w * 0.3, h, photo_next, NULL);
+    lui_hit(w * 0.3, 0, w * 0.4, h, photo_toggle_bar, NULL);
+    if (photo_bar) {
+        cairo_set_source_rgba(cr, 0, 0, 0, 0.6);
+        cairo_rectangle(cr, 0, 0, w, BAR);
+        cairo_fill(cr);
+        int pr = lui_pressed(4, 4, BTN, BTN);
+        if (pr) lui_round_rect(cr, 4, 4, BTN, BTN, 8, C_ACTIVE);
+        lui_icon(cr, "go-previous-symbolic", 4 + (BTN - 48) / 2, 4 + (BTN - 48) / 2, 48, C_TXT);
+        lui_hit(0, 0, BTN + 8, BAR, close_photo, NULL);
+        char *t = g_strdup_printf("%d / %u", photo_idx + 1, photos->len);
+        int h1 = lui_text_height(t, PT_TITLE, 0, LUI_BOLD);
+        int h2 = lui_text_height(it->name, PT_SUB, w - BTN - 32, LUI_ELLIPSIZE);
+        double ty = (BAR - h1 - h2) / 2;
+        lui_text(cr, BTN + 16, ty, w - BTN - 32, 0, t, PT_TITLE, C_TXT, LUI_BOLD);
+        lui_text(cr, BTN + 16, ty + h1, w - BTN - 32, 0, it->name, PT_SUB, C_SUB, LUI_ELLIPSIZE);
+        g_free(t);
+    }
 }
 
 /* ------------------------------------------------------------------ actions */
@@ -758,6 +969,8 @@ static void on_item(void *d) {
             if (g_ptr_array_index(a, i) == it) idx = i;
         play_music(a, idx);
         g_ptr_array_free(a, TRUE);
+    } else if (it->is_photo) {
+        open_photo(it);
     } else if (is_video(it)) {
         np_visible = 0;
         Job *j = job_new(JOB_VIDEO);
@@ -821,6 +1034,7 @@ static int update_np(void *d) {
 
 static int on_key(unsigned long ks) {
     if (ks == XK_Escape) {
+        if (page == PAGE_PHOTO) { close_photo(NULL); return 1; }
         if (nav->len) go_back(NULL);
         return 1;
     }
@@ -841,11 +1055,13 @@ static void icon_button(cairo_t *cr, double x, double y, double w, double h, con
 #define ROW_H 100
 static int h_line1, h_line2;      /* single-line heights of the two fonts, measured once */
 
-static double row(cairo_t *cr, double y, int w, const char *icon, const char *l1, const char *l2, lui_cb cb, void *data) {
+static double row(cairo_t *cr, double y, int w, const char *icon, Item *pic, const char *l1, const char *l2, lui_cb cb,
+                  void *data) {
     double rh = ROW_H;            /* fixed: hidden rows are skipped without laying out any text */
     if (!lui_scroll_visible(&list_scroll, y, rh)) return rh + 2;
     double tx = 24, tw = w - 48;
     if (icon) tx += 48 + 16, tw -= 48 + 16;
+    if (pic && pic->image_tag) tx = 16 + THUMB + 16, tw = w - tx - 24;   /* picture instead of the icon */
     if (!h_line1) {
         h_line1 = lui_text_height("Ag", PT, 0, 0);
         h_line2 = lui_text_height("Ag", PT_SUB, 0, 0);
@@ -853,7 +1069,11 @@ static double row(cairo_t *cr, double y, int w, const char *icon, const char *l1
     int h1 = h_line1, h2 = l2 && *l2 ? h_line2 : 0;
     int pr = lui_pressed(0, y, w, rh);
     lui_rect(cr, 0, y, w, rh, pr ? C_ACTIVE : C_ROW);
-    if (icon) lui_icon(cr, icon, 24, y + (rh - 48) / 2, 48, C_TXT);
+    if (pic && pic->image_tag) {
+        cairo_surface_t *t = img_get(pic, 1, THUMB, THUMB, NULL);
+        if (t) lui_image_fit(cr, t, 16, y + (rh - THUMB) / 2, THUMB, THUMB);
+        else lui_icon(cr, pic->is_folder ? "folder" : "image-x-generic", 16 + (THUMB - 48) / 2, y + (rh - 48) / 2, 48, C_SUB);
+    } else     if (icon) lui_icon(cr, icon, 24, y + (rh - 48) / 2, 48, C_TXT);
     double ty = y + (rh - h1 - h2) / 2;
     lui_text(cr, tx, ty, tw, 0, l1, PT, C_TXT, LUI_ELLIPSIZE);
     if (h2) lui_text(cr, tx, ty + h1, tw, 0, l2, PT_SUB, C_SUB, LUI_ELLIPSIZE);
@@ -904,6 +1124,7 @@ static void draw_login(cairo_t *cr, int w, double y) {
 
 static void draw(cairo_t *cr, int w, int h) {
     g_ptr_array_set_size(grave, 0);
+    if (page == PAGE_PHOTO) { draw_photo(cr, w, h); return; }
     /* top bar: back, title, log out */
     int can_back = nav->len > 0 && page != PAGE_LOGIN;
     icon_button(cr, 4, 4, BTN, BTN, "go-previous-symbolic", can_back, go_back, NULL);
@@ -921,7 +1142,7 @@ static void draw(cairo_t *cr, int w, int h) {
         GPtrArray *a = audio_items();
         if (a->len) {
             char *t = g_strdup_printf("Spela alla (%u)", a->len);
-            cy += row(cr, cy, w, "media-playback-start-symbolic", t, NULL, on_play_all, NULL);
+            cy += row(cr, cy, w, "media-playback-start-symbolic", NULL, t, NULL, on_play_all, NULL);
             g_free(t);
         }
         g_ptr_array_free(a, TRUE);
@@ -934,7 +1155,7 @@ static void draw(cairo_t *cr, int w, int h) {
             if (it->year) g_string_append_printf(sub, "%d", it->year);
             if (it->ticks) g_string_append_printf(sub, "%s%d min", sub->len ? " · " : "", (int)((it->ticks + 300000000) / 600000000));
             if (it->is_folder && *it->type) g_string_append_printf(sub, "%s%s", sub->len ? " · " : "", it->type);
-            cy += row(cr, cy, w, it->is_folder ? "folder" : NULL, name, sub->str, on_item, it);
+            cy += row(cr, cy, w, it->is_folder ? "folder" : NULL, it, name, sub->str, on_item, it);
             g_string_free(sub, TRUE);
             g_free(name);
         }
@@ -965,6 +1186,11 @@ int main(int argc, char **argv) {
     e_pw.activate = do_login;
     lui_set_draw(draw);
     lui_set_key_handler(on_key);
+    lui_set_hscroll_handler(on_hscroll);
+    img_cache = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, (GDestroyNotify)cairo_surface_destroy);
+    img_pending = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
+    img_pool = g_thread_pool_new(img_work, NULL, 2, FALSE, NULL);
+    g_thread_pool_set_sort_function(img_pool, img_newest_first, NULL);
     lui_on_signal(SIGUSR1, on_usr1, NULL);
     lui_timeout_add(1000, update_np, NULL);
     if (logged_in()) load_views();

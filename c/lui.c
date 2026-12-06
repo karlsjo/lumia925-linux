@@ -39,6 +39,7 @@ static PangoContext *pctx;
 static void (*draw_cb)(cairo_t *, int, int);
 static int (*key_cb)(unsigned long);
 static void (*xevent_cb)(void *);
+static void (*hscroll_cb)(double dx);   /* horizontal scrolling / swipes, px (+ = content moves left) */
 static int need_redraw = 1, quitting, mapped;
 static Time last_time;
 static char app_name[64];
@@ -637,6 +638,7 @@ void *lui_display(void) { return dpy; }
 unsigned long lui_xwindow(void) { return win; }
 unsigned long lui_time(void) { return last_time; }
 void lui_set_xevent_handler(void (*cb)(void *xevent)) { xevent_cb = cb; }
+void lui_set_hscroll_handler(void (*cb)(double dx)) { hscroll_cb = cb; }
 
 int lui_width(void) { return W; }
 int lui_height(void) { return H; }
@@ -831,7 +833,11 @@ static void xi_motion(XIDeviceEvent *e) {
         double v = *val++;
         for (int j = 0; j < d->nval; j++) {
             if (d->v[j].number != i) continue;
-            if (d->v[j].has_last && d->v[j].vertical) do_scroll((v - d->v[j].last) / d->v[j].incr * SCROLL_PX_PER_CLICK);
+            if (d->v[j].has_last) {
+                double px = (v - d->v[j].last) / d->v[j].incr * SCROLL_PX_PER_CLICK;
+                if (d->v[j].vertical) do_scroll(px);
+                else if (hscroll_cb && px != 0) { if (button_down) press_cancelled = 1; hscroll_cb(px); need_redraw = 1; }
+            }
             d->v[j].last = v;
             d->v[j].has_last = 1;
         }
@@ -871,6 +877,10 @@ static void handle_event(XEvent *ev) {
             if (e->detail == 1) pointer_press(e->event_x, e->event_y);
             else if (e->detail >= 4 && e->detail <= 5 && !(e->flags & XIPointerEmulated))
                 do_scroll(e->detail == 4 ? -SCROLL_PX_PER_CLICK : SCROLL_PX_PER_CLICK);
+            else if (e->detail >= 6 && e->detail <= 7 && !(e->flags & XIPointerEmulated) && hscroll_cb) {
+                hscroll_cb(e->detail == 6 ? -SCROLL_PX_PER_CLICK : SCROLL_PX_PER_CLICK);
+                need_redraw = 1;
+            }
             break;
         case XI_ButtonRelease:
             if (e->detail == 1) pointer_release(e->event_x, e->event_y);
@@ -960,4 +970,55 @@ int lui_run(void) {
     XDestroyWindow(dpy, win);
     XCloseDisplay(dpy);
     return 0;
+}
+
+/* ------------------------------------------------------------------ images (any thread) */
+#include <gdk-pixbuf/gdk-pixbuf.h>
+
+cairo_surface_t *lui_image_from_data(const void *data, size_t len) {
+    GdkPixbufLoader *ld = gdk_pixbuf_loader_new();
+    cairo_surface_t *s = NULL;
+    if (gdk_pixbuf_loader_write(ld, data, len, NULL) && gdk_pixbuf_loader_close(ld, NULL)) {
+        GdkPixbuf *pb = gdk_pixbuf_loader_get_pixbuf(ld);
+        if (pb) {
+            GdkPixbuf *o = gdk_pixbuf_apply_embedded_orientation(pb);   /* EXIF rotation from cameras */
+            int w = gdk_pixbuf_get_width(o), h = gdk_pixbuf_get_height(o), n = gdk_pixbuf_get_n_channels(o);
+            int alpha = gdk_pixbuf_get_has_alpha(o), rs = gdk_pixbuf_get_rowstride(o);
+            const guchar *px = gdk_pixbuf_read_pixels(o);
+            s = cairo_image_surface_create(alpha ? CAIRO_FORMAT_ARGB32 : CAIRO_FORMAT_RGB24, w, h);
+            unsigned char *dst = cairo_image_surface_get_data(s);
+            int ds = cairo_image_surface_get_stride(s);
+            for (int y = 0; y < h; y++) {
+                const guchar *p = px + y * rs;
+                uint32_t *q = (uint32_t *)(dst + y * ds);
+                for (int x = 0; x < w; x++, p += n) {
+                    unsigned a = alpha ? p[3] : 255;
+                    q[x] = a << 24 | (p[0] * a / 255) << 16 | (p[1] * a / 255) << 8 | (p[2] * a / 255);
+                }
+            }
+            cairo_surface_mark_dirty(s);
+            g_object_unref(o);
+        }
+    } else {
+        gdk_pixbuf_loader_close(ld, NULL);
+    }
+    g_object_unref(ld);
+    return s;
+}
+
+/* draw an image scaled to fit (never enlarged beyond 2x) and centred in the box */
+void lui_image_fit(cairo_t *cr, cairo_surface_t *img, double x, double y, double w, double h) {
+    double iw = cairo_image_surface_get_width(img), ih = cairo_image_surface_get_height(img);
+    if (iw <= 0 || ih <= 0) return;
+    double sc = MIN(w / iw, h / ih);
+    if (sc > 2) sc = 2;
+    cairo_save(cr);
+    cairo_rectangle(cr, x, y, w, h);
+    cairo_clip(cr);
+    cairo_translate(cr, x + (w - iw * sc) / 2, y + (h - ih * sc) / 2);
+    cairo_scale(cr, sc, sc);
+    cairo_set_source_surface(cr, img, 0, 0);
+    cairo_pattern_set_filter(cairo_get_source(cr), sc < 1 ? CAIRO_FILTER_GOOD : CAIRO_FILTER_BILINEAR);
+    cairo_paint(cr);
+    cairo_restore(cr);
 }

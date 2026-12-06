@@ -34,6 +34,8 @@ void *lui_display(void);         /* Display* */
 unsigned long lui_xwindow(void); /* Window */
 unsigned long lui_time(void);    /* server time of the last input event (for _NET_ACTIVE_WINDOW etc.) */
 void lui_set_xevent_handler(void (*cb)(void *xevent));   /* every core X event (XEvent*), e.g. FocusOut */
+/* horizontal scrolling (one-finger sideways swipe via lumia-touchd), px: negative = finger moved right */
+void lui_set_hscroll_handler(void (*cb)(double dx));
 void lui_on_signal(int signo, lui_cb cb, void *data);   /* e.g. SIGUSR1 = bring to front */
 int lui_width(void);
 int lui_height(void);
@@ -61,6 +63,10 @@ int lui_text_height(const char *text, double pt, double w, int flags);
  * in rgb. Returns 0 if not found. */
 int lui_icon(cairo_t *cr, const char *name, double x, double y, int size, unsigned rgb);
 int lui_icon_exists(const char *name);
+/* decode a JPEG/PNG/... (any thread; EXIF orientation applied); NULL on error */
+cairo_surface_t *lui_image_from_data(const void *data, size_t len);
+/* draw img scaled to fit and centred in the box */
+void lui_image_fit(cairo_t *cr, cairo_surface_t *img, double x, double y, double w, double h);
 
 /* ---- interaction (call while drawing) */
 /* tap target in the current coordinates (inside a scroll area: content coordinates) */
