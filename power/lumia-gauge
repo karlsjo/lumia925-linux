@@ -1,0 +1,236 @@
+#!/usr/bin/python3
+# Lumia 925 fuel gauge: battery % from the PM8921 BMS coulomb counter instead of the voltage.
+#
+# The pm8921 charger driver's "capacity" is a voltage estimate. Plugging in the charger raises the
+# battery voltage by 0.1-0.2 V at once, so the panel jumped e.g. 50 % -> 70 %. This daemon counts the
+# charge that really goes in and out (/sys/kernel/debug/lumia-bms, lumia-bms.ko) and only uses the
+# voltage to anchor the scale:
+#   - 100 % when charging has finished (charger status Full, or >= 4.08 V with < 80 mA charge current)
+#   - 0-5 % when the loaded voltage falls below 3.55 V (near empty)
+#   - first start / implausible state: OCV estimate from voltage + current * internal resistance
+# Usable capacity is learned from a full -> near-empty discharge (default 1600 mAh: BL-4YW 2000 mAh,
+# charged only to 4.1 V, aged; 2026-12-02 log: 479 mAh = 38 % of the voltage scale).
+#
+# Output: /run/lumia-gauge (key=value lines, read by /usr/local/bin/lumia-battery).
+# State:  /var/lib/lumia-gauge/state.json (saved every 5 min and on SIGTERM, so it survives reboot).
+# Log:    /var/log/lumia-gauge.log. Start detached: setsid /usr/local/bin/lumia-gauge &
+import json, os, signal, subprocess, sys, time
+
+BMS = "/sys/kernel/debug/lumia-bms"
+PS = "/sys/class/power_supply"
+OUT = "/run/lumia-gauge"
+STATE = "/var/lib/lumia-gauge/state.json"
+INTERVAL = 20           # s between samples
+SAVE_EVERY = 300        # s between state saves
+RS = 10.0               # sense resistor, mOhm
+UAH_PER_COUNT = 86.8056 * 55 / 32768 / 3600 * 1000 / RS   # cc_raw -> µAh (cc_raw rises on discharge)
+MA_PER_VSENSE = 5.42535 / RS                               # vsense raw -> mA (+ = discharge)
+R_INT = 0.15            # battery + path internal resistance, ohm (estimate)
+CAP_DEFAULT = 1600_000  # µAh
+CAP_MIN, CAP_MAX = 800_000, 2100_000
+FULL_MV, FULL_MA = 4080, 80
+EMPTY_MV = 3550         # loaded voltage that means "nearly empty"
+EMPTY_PCT = 3
+
+# OCV (mV) -> % of the capacity usable up to 4.1 V. Generic Li-ion curve rescaled so 4.10 V = 100 %.
+OCV = [(3400, 0), (3610, 6), (3690, 11), (3710, 17), (3730, 22), (3750, 28), (3770, 34), (3790, 39),
+       (3800, 45), (3820, 51), (3840, 56), (3850, 62), (3870, 67), (3910, 73), (3950, 79), (3980, 84),
+       (4020, 90), (4060, 95), (4100, 100)]
+
+
+def log(msg):
+    print(time.strftime("%F %T"), msg, flush=True)
+
+
+def rd(path, default=None):
+    try:
+        with open(path) as f:
+            return f.read().strip()
+    except OSError:
+        return default
+
+
+def ocv_pct(mv):
+    if mv <= OCV[0][0]:
+        return 0.0
+    for (v0, p0), (v1, p1) in zip(OCV, OCV[1:]):
+        if mv <= v1:
+            return p0 + (p1 - p0) * (mv - v0) / (v1 - v0)
+    return 100.0
+
+
+def sample():
+    p = rd(BMS, "").split()          # "cc <s32> vsense <s16> ctl 0x.."
+    cc, vs = int(p[1]), int(p[3])
+    return {
+        "cc": cc,
+        "ma": vs * MA_PER_VSENSE,
+        "mv": int(rd(PS + "/battery/voltage_now", "0")) // 1000,
+        "status": rd(PS + "/battery/status", "Unknown"),
+        "usb": rd(PS + "/usb/online", "0") == "1",
+        "temp": int(rd(PS + "/battery/temp", "0") or 0),
+    }
+
+
+def cc_delta(cc_new, cc_old):
+    d = (cc_new - cc_old) & 0xFFFFFFFF   # 32-bit counter
+    if d >= 1 << 31:
+        d -= 1 << 32
+    return d * UAH_PER_COUNT             # µAh, + = discharged
+
+
+class Gauge:
+    def __init__(self):
+        self.cap = CAP_DEFAULT
+        self.soc = None          # µAh remaining
+        self.cc = None
+        self.full_anchor = None  # µAh discharged since the last full charge (for capacity learning)
+        self.charged_since_full = False
+        self.last_save = 0
+
+    # ---- persistence ----
+    def load(self, s):
+        try:
+            with open(STATE) as f:
+                st = json.load(f)
+        except (OSError, ValueError):
+            log("no saved state")
+            return False
+        self.cap = min(max(int(st.get("cap", CAP_DEFAULT)), CAP_MIN), CAP_MAX)
+        boot = rd("/proc/sys/kernel/random/boot_id")
+        soc = float(st["soc"])
+        if st.get("boot") == boot:
+            soc -= cc_delta(s["cc"], st["cc"])          # daemon restart: CC is continuous
+        else:
+            d = cc_delta(s["cc"], st["cc"])
+            # after a reboot the CC may have been reset; only trust a plausible delta
+            if abs(d) < self.cap:
+                soc -= d
+            log("new boot: saved %.0f%%, cc delta %.0f mAh %s" %
+                (100 * float(st["soc"]) / self.cap, d / 1000, "applied" if abs(d) < self.cap else "ignored"))
+        self.soc = min(max(soc, 0.0), self.cap)
+        self.full_anchor = st.get("full_anchor")
+        self.charged_since_full = bool(st.get("charged_since_full", False))
+        self.cc = s["cc"]
+        # sanity check against the voltage (only when not charging: then it is fairly honest)
+        if not s["usb"]:
+            v = ocv_pct(s["mv"] + s["ma"] * R_INT)
+            if abs(self.pct() - v) > 30:
+                log("saved %.0f%% disagrees with voltage %.0f%%, re-initialising" % (self.pct(), v))
+                return False
+        log("loaded state: %.1f%% of %.0f mAh" % (self.pct(), self.cap / 1000))
+        return True
+
+    def save(self):
+        st = {"soc": self.soc, "cap": self.cap, "cc": self.cc, "boot": rd("/proc/sys/kernel/random/boot_id"),
+              "full_anchor": self.full_anchor, "charged_since_full": self.charged_since_full, "time": time.time()}
+        os.makedirs(os.path.dirname(STATE), exist_ok=True)
+        tmp = STATE + ".tmp"
+        with open(tmp, "w") as f:
+            json.dump(st, f)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, STATE)
+        self.last_save = time.monotonic()
+
+    # ---- gauge ----
+    def pct(self):
+        return 100.0 * self.soc / self.cap
+
+    def init_from_voltage(self, s):
+        # open-circuit voltage ~ terminal voltage + I*R (I < 0 while charging)
+        p = ocv_pct(s["mv"] + s["ma"] * R_INT)
+        self.soc = self.cap * p / 100
+        self.cc = s["cc"]
+        self.full_anchor = None
+        log("init from voltage: %d mV, %.0f mA -> %.0f%%" % (s["mv"], s["ma"], p))
+
+    def step(self, s):
+        d = cc_delta(s["cc"], self.cc)
+        self.cc = s["cc"]
+        if abs(d) > 200_000:   # > 200 mAh in one interval: counter reset or glitch, ignore
+            log("cc jump %.0f mAh ignored" % (d / 1000))
+            d = 0
+        self.soc -= d
+        if self.full_anchor is not None:
+            self.full_anchor += d
+        if d < 0:
+            self.charged_since_full = True
+
+        # anchor: charge finished
+        full = s["status"] == "Full" or (s["usb"] and s["mv"] >= FULL_MV and -FULL_MA < s["ma"] < FULL_MA / 2)
+        if full:
+            if self.pct() < 99.5:
+                log("full: %.1f%% -> 100%%" % self.pct())
+            self.soc = self.cap
+            self.full_anchor = 0.0
+            self.charged_since_full = False
+        # anchor: nearly empty (loaded voltage, not charging)
+        elif not s["usb"] and 0 < s["mv"] < EMPTY_MV and s["ma"] < 600:
+            if self.full_anchor is not None and not self.charged_since_full and self.full_anchor > 0.4 * self.cap:
+                new = self.full_anchor / (1 - EMPTY_PCT / 100)
+                new = min(max(new, CAP_MIN), CAP_MAX)
+                cap = 0.6 * self.cap + 0.4 * new
+                log("capacity learned: %.0f mAh used since full -> %.0f mAh (was %.0f)" %
+                    (self.full_anchor / 1000, cap / 1000, self.cap / 1000))
+                self.cap = cap
+                self.full_anchor = None
+            if self.pct() > EMPTY_PCT + 2:
+                log("near empty at %d mV: %.1f%% -> %d%%" % (s["mv"], self.pct(), EMPTY_PCT))
+                self.soc = self.cap * EMPTY_PCT / 100
+        # while discharging the gauge must not claim 100 %; while charging not 0 %
+        self.soc = min(max(self.soc, 0.0), self.cap)
+        if s["usb"] and not full:
+            self.soc = min(self.soc, self.cap * 0.99)
+
+    def write(self, s):
+        tmp = OUT + ".tmp"
+        with open(tmp, "w") as f:
+            f.write("capacity=%d\npercent=%.1f\nremaining_mah=%.0f\nfull_mah=%.0f\ncurrent_ma=%.0f\n"
+                    "voltage_mv=%d\nstatus=%s\nusb=%d\nupdated=%d\n" %
+                    (round(self.pct()), self.pct(), self.soc / 1000, self.cap / 1000, s["ma"],
+                     s["mv"], s["status"], s["usb"], time.time()))
+        os.replace(tmp, OUT)
+
+
+def main():
+    os.environ["PATH"] = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+    subprocess.run("mountpoint -q /sys/kernel/debug || mount -t debugfs none /sys/kernel/debug; "
+                   "lsmod | grep -q lumia_bms || modprobe lumia-bms", shell=True)
+    for _ in range(30):
+        if os.path.exists(BMS) and os.path.exists(PS + "/battery"):
+            break
+        time.sleep(2)
+    g = Gauge()
+    s = sample()
+    if not g.load(s):
+        g.init_from_voltage(s)
+
+    def stop(*_):
+        try:
+            g.save()
+            log("stopped, saved %.1f%%" % g.pct())
+        finally:
+            sys.exit(0)
+    signal.signal(signal.SIGTERM, stop)
+    signal.signal(signal.SIGINT, stop)
+
+    prev_usb = s["usb"]
+    while True:
+        try:
+            s = sample()
+            g.step(s)
+            g.write(s)
+            if s["usb"] != prev_usb:
+                log("usb %s at %.1f%% (%d mV, %.0f mA)" % ("in" if s["usb"] else "out", g.pct(), s["mv"], s["ma"]))
+                prev_usb = s["usb"]
+                g.save()
+            elif time.monotonic() - g.last_save > SAVE_EVERY:
+                g.save()
+        except Exception as e:   # keep running (e.g. debugfs briefly gone)
+            log("error: %r" % e)
+        time.sleep(INTERVAL)
+
+
+if __name__ == "__main__":
+    main()

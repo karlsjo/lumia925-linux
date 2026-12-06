@@ -1,21 +1,34 @@
 #!/bin/sh
-# Lumia 925: battery for the XFCE panel (xfce4-genmon-plugin). No upower/udev on this system, so read
-# the PM8921 charger driver's sysfs directly. Capacity is a voltage estimate (no fuel gauge driver yet).
+# Lumia 925: battery for the XFCE panel (xfce4-genmon-plugin). No upower/udev on this system.
+# Capacity comes from /usr/local/bin/lumia-gauge (BMS coulomb counter, /run/lumia-gauge); if that is
+# missing or stale, fall back to the PM8921 charger driver's voltage estimate (jumps when the charger
+# is plugged in/out).
 B=/sys/class/power_supply/battery
 [ -d $B ] || { echo "<txt>no bat</txt>"; exit 0; }
-CAP=$(cat $B/capacity 2>/dev/null)
+G=/run/lumia-gauge
 ST=$(cat $B/status 2>/dev/null)
 MV=$(( $(cat $B/voltage_now 2>/dev/null || echo 0) / 1000 ))
 T=$(cat $B/temp 2>/dev/null)
 USB=$(cat /sys/class/power_supply/usb/online 2>/dev/null)
+get() { sed -n "s/^$1=//p" $G 2>/dev/null; }
+UPD=$(get updated)
+if [ -n "$UPD" ] && [ $(( $(date +%s) - UPD )) -lt 120 ]; then
+    CAP=$(get capacity); SRC="coulomb counter"
+    MA=$(get current_ma)
+    EXTRA="Remaining: $(get remaining_mah) of $(get full_mah) mAh
+Current: ${MA} mA ($([ "${MA#-}" != "$MA" ] && echo charging || echo discharging))
+"
+else
+    CAP=$(cat $B/capacity 2>/dev/null); SRC="voltage estimate"; EXTRA=""
+fi
 case $ST in
     Charging) ICON="⚡" ;;
     Full)     ICON="✓" ;;
     *)        ICON="" ;;
 esac
 echo "<txt> ${ICON}${CAP}% </txt>"
-echo "<tool>Battery: ${CAP}% (voltage estimate)
-Status: ${ST}
-Voltage: ${MV} mV
+echo "<tool>Battery: ${CAP}% (${SRC})
+${EXTRA}Status: ${ST}
+Voltage: ${MV} mV (charger estimate $(cat $B/capacity 2>/dev/null)%)
 Temperature: $((T / 10)).$((T % 10)) °C
 USB power: $([ "$USB" = 1 ] && echo yes || echo no)</tool>"

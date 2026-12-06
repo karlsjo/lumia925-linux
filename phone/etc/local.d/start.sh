@@ -25,6 +25,10 @@ echo N > /sys/module/printk/parameters/ignore_loglevel 2>/dev/null; dmesg -n 1
 modprobe lumia-pshold; modprobe pmic8xxx-pwrkey
 [ -x /usr/local/bin/lumia-powerkey ] && [ ! -e /etc/lumia-nopowerkey ] &&
     setsid /usr/local/bin/lumia-powerkey >> /var/log/lumia-powerkey.log 2>&1 &
+# Battery % from the BMS coulomb counter (/usr/local/bin/lumia-gauge -> /run/lumia-gauge, read by the panel
+# meter lumia-battery). touch /etc/lumia-nogauge to disable (the panel then shows the voltage estimate).
+[ -x /usr/local/bin/lumia-gauge ] && [ ! -e /etc/lumia-nogauge ] &&
+    setsid /usr/local/bin/lumia-gauge >> /var/log/lumia-gauge.log 2>&1 &
 # Lower the RPM DDR/bus clock votes from maximum (/usr/local/sbin/lumia-busvotes, ~-35 mA idle).
 # touch /etc/lumia-nobusvotes to disable.
 [ -x /usr/local/sbin/lumia-busvotes ] && [ ! -e /etc/lumia-nobusvotes ] && { echo "=== $(date) bus votes"; /usr/local/sbin/lumia-busvotes; }
