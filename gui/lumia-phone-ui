@@ -43,7 +43,7 @@ x xfce4-panel /panels/dark-mode bool true
 xfconf-query -c xfce4-panel -p /panels/panel-1/plugin-ids -rR
 xfconf-query -c xfce4-panel -p /panels/panel-1/plugin-ids \
     -n -t int -s 1 -t int -s 13 -t int -s 14 -t int -s 16 \
-    -t int -s 2 -t int -s 3 -t int -s 6 -t int -s 20 -t int -s 8 -t int -s 10   # 20 = battery (genmon)
+    -t int -s 2 -t int -s 3 -t int -s 6 -t int -s 21 -t int -s 20 -t int -s 8 -t int -s 10   # 21 = Wi-Fi, 20 = battery (genmon)
 # app switcher: launcher 16 + resident process (GTK/Wnck take ~4.5 s to load, so it is started at login)
 SW='[Desktop Entry]
 Type=Application

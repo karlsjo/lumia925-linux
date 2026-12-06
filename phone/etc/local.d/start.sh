@@ -12,6 +12,10 @@ export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 sysctl -q -p /etc/sysctl.d/90-lumia-panic.conf
 mountpoint -q /sys/fs/pstore || mount -t pstore pstore /sys/fs/pstore 2>/dev/null
 
+# /dev/fd, /dev/stdin etc. (no udev/mdev to create them; bash process substitution needs /dev/fd, e.g. wg-quick)
+[ -e /dev/fd ] || ln -s /proc/self/fd /dev/fd
+for i in 0:stdin 1:stdout 2:stderr; do [ -e /dev/${i#*:} ] || ln -s /proc/self/fd/${i%%:*} /dev/${i#*:}; done
+
 # Compressed swap in RAM (zram, 448 MB lz4): without swap Firefox could exhaust the 856 MB and the phone
 # thrashed to a standstill. /usr/local/sbin/lumia-zram; touch /etc/lumia-nozram to disable.
 [ -x /usr/local/sbin/lumia-zram ] && /usr/local/sbin/lumia-zram
@@ -118,30 +122,21 @@ fi
 SER=$(cat /sys/block/mmcblk0/device/serial 2>/dev/null)
 MAC=$(echo "lumia822-wlan-$SER" | md5sum | sed 's/^\(..\)\(..\)\(..\)\(..\)\(..\).*/02:\1:\2:\3:\4:\5/')
 ip link set wlan0 address "$MAC"
-CONF=/etc/wpa_supplicant/wpa_supplicant.conf
-if [ ! -s $CONF ]; then
-    ip link set wlan0 up
-    echo "wlan0 is up, but there is no $CONF (put wpa_supplicant.conf in C:\\EFIESP\\linux\\)"
-    exit 0
-fi
+# Connect: saved networks are in /etc/wpa_supplicant/lumia.conf (managed by the lumia-wifi app);
+# a wpa_supplicant.conf dropped in C:\EFIESP\linux\ is merged into it once per change.
+# Wi-Fi switched off in the app (/etc/lumia-wifi-off) stays off. Helper: /usr/local/sbin/lumia-wifi-up
+lumia-wifi-up import
+lumia-wifi-up up
 
-# Connect. Power save must be off BEFORE associating: with the 2012 firmware, entering BMPS
-# leaves the TX ring stuck ("Failed to flush hardware tx queues"), and turning it off later
-# does not recover it.
-connect() {
-    killall wpa_supplicant udhcpc 2>/dev/null; sleep 1
-    ip link set wlan0 down; ip link set wlan0 up
-    iw dev wlan0 set power_save off
-    wpa_supplicant -B -D nl80211 -i wlan0 -c $CONF
-    udhcpc -i wlan0 -b -t 20 -T 3 -x hostname:lumia822
-}
-connect
-
-# Watchdog: if the router stops answering 3 checks in a row, reconnect.
+# Watchdog: if the router stops answering 3 checks in a row, reconnect (not while switched off,
+# not while not associated - then wpa_supplicant is still looking or no network is known).
 FAIL=0
 while sleep 60; do
+    [ -e /etc/lumia-wifi-off ] && { FAIL=0; continue; }
+    pidof wpa_supplicant >/dev/null || { echo "=== $(date) wpa_supplicant gone, restarting"; lumia-wifi-up up; continue; }
     GW=$(ip route show dev wlan0 | sed -n 's/^default via \([0-9.]*\).*/\1/p' | head -1)
+    [ -z "$GW" ] && ! iw dev wlan0 link | grep -q '^Connected' && { FAIL=0; continue; }
     if [ -n "$GW" ] && ping -c 2 -W 3 -I wlan0 "$GW" >/dev/null 2>&1; then FAIL=0; continue; fi
     FAIL=$((FAIL + 1))
-    if [ $FAIL -ge 3 ]; then echo "=== $(date) no answer from gateway, reconnecting"; connect; FAIL=0; fi
+    if [ $FAIL -ge 3 ]; then echo "=== $(date) no answer from gateway, reconnecting"; lumia-wifi-up up; FAIL=0; fi
 done

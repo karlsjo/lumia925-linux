@@ -1,0 +1,64 @@
+#!/bin/sh
+# Lumia 925 Wi-Fi control (/usr/local/sbin/lumia-wifi-up), used by start.sh and the lumia-wifi app.
+#   lumia-wifi-up import   merge networks from /etc/wpa_supplicant/wpa_supplicant.conf (copied from
+#                          C:\EFIESP\linux\ by /init on every boot) into the saved list, once per change
+#   lumia-wifi-up up       (re)start wpa_supplicant + DHCP on wlan0, unless Wi-Fi is switched off
+#   lumia-wifi-up on|off   switch Wi-Fi on/off (off survives reboot: /etc/lumia-wifi-off)
+#   lumia-wifi-up dhcp     get a new address (after switching network)
+# Saved networks: /etc/wpa_supplicant/lumia.conf (written by wpa_supplicant itself, update_config=1).
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+CONF=/etc/wpa_supplicant/lumia.conf
+SRC=/etc/wpa_supplicant/wpa_supplicant.conf
+OFF=/etc/lumia-wifi-off
+IF=wlan0
+
+mkconf() {
+    [ -s $CONF ] && return
+    mkdir -p /etc/wpa_supplicant
+    printf 'ctrl_interface=/var/run/wpa_supplicant\nupdate_config=1\n\n' > $CONF
+    chmod 600 $CONF
+}
+
+import() {
+    mkconf
+    [ -s $SRC ] || return 0
+    SUM=$(md5sum < $SRC | cut -d' ' -f1)
+    [ "$(cat /etc/wpa_supplicant/.imported 2>/dev/null)" = "$SUM" ] && return 0
+    # append every network block whose ssid= line is not already saved
+    awk 'FNR == NR { if ($0 ~ /^[ \t]*ssid=/) { s = $0; sub(/^[ \t]*/, "", s); have[s] = 1 } next }
+         /^[ \t]*network=\{/ { blk = "network={\n"; inb = 1; ssid = ""; next }
+         inb && /^[ \t]*\}/ { inb = 0; if (ssid != "" && !(ssid in have)) { printf "%s}\n\n", blk; n++ } next }
+         inb { if ($0 ~ /^[ \t]*ssid=/) { ssid = $0; sub(/^[ \t]*/, "", ssid) } blk = blk $0 "\n" }
+         END { if (n) print n " network(s) imported" > "/dev/stderr" }' $CONF $SRC > $CONF.new
+    cat $CONF.new >> $CONF; rm -f $CONF.new
+    echo "$SUM" > /etc/wpa_supplicant/.imported
+}
+
+up() {
+    [ -e $OFF ] && { echo "Wi-Fi is switched off ($OFF)"; return 0; }
+    mkconf
+    killall wpa_supplicant udhcpc 2>/dev/null; sleep 1
+    ip link set $IF down; ip link set $IF up
+    # Power save must be off BEFORE associating: with the 2012 firmware, entering BMPS leaves the
+    # TX ring stuck ("Failed to flush hardware tx queues"), and turning it off later does not recover it.
+    iw dev $IF set power_save off
+    wpa_supplicant -B -D nl80211 -i $IF -c $CONF
+    udhcpc -i $IF -b -t 20 -T 3 -x hostname:lumia822
+}
+
+dhcp() {
+    if P=$(pidof udhcpc); then
+        kill -USR2 $P; sleep 0.3; kill -USR1 $P     # release, then discover on the new network
+    else
+        udhcpc -i $IF -b -t 20 -T 3 -x hostname:lumia822
+    fi
+}
+
+case $1 in
+    import) import ;;
+    up) up ;;
+    on) rm -f $OFF; up ;;
+    off) touch $OFF; killall wpa_supplicant udhcpc 2>/dev/null; ip addr flush dev $IF 2>/dev/null; ip link set $IF down ;;
+    dhcp) dhcp ;;
+    *) echo "usage: $0 import|up|on|off|dhcp" >&2; exit 1 ;;
+esac

@@ -1,0 +1,680 @@
+#!/usr/bin/env python3
+# Lumia 925: Wi-Fi settings (/usr/local/bin/lumia-wifi), finger sized, same look as lumia-switcher.
+# Talks to wpa_supplicant through wpa_cli (ctrl_interface in /etc/wpa_supplicant/lumia.conf); switching
+# Wi-Fi on/off and DHCP go through /usr/local/sbin/lumia-wifi-up. Opened from the panel Wi-Fi icon
+# (genmon, /usr/local/bin/lumia-wifi-status). A second start brings the running window to the front.
+import os, sys, signal, subprocess, re
+
+PIDFILE = "/tmp/lumia-wifi-%d.pid" % os.getuid()
+IF = "wlan0"
+HELPER = "/usr/local/sbin/lumia-wifi-up"
+OFF = "/etc/lumia-wifi-off"
+ICON = 48
+
+
+def signal_resident():
+    try:
+        pid = int(open(PIDFILE).read())
+        if pid != os.getpid() and b"lumia-wifi" in open("/proc/%d/cmdline" % pid, "rb").read():
+            os.kill(pid, signal.SIGUSR1)
+            return True
+    except (OSError, ValueError):
+        pass
+    return False
+
+
+if signal_resident():           # before the slow imports
+    sys.exit(0)
+import gi
+gi.require_version("Gtk", "3.0")
+from gi.repository import Gtk, Gdk, GLib, Pango
+
+CSS = b"""
+#wifi { background-color: #1e1e1e; }
+#wifi label { color: #f0f0f0; }
+#wifi image { color: #f0f0f0; -gtk-icon-style: symbolic; }
+#wifi .sub image, #wifi image.lock { color: #b8b8b8; }
+#wifi .head { font-size: 1.3em; font-weight: bold; padding: 18px 20px; }
+#wifi .status { background: #283d5a; padding: 14px 20px; }
+#wifi .status.off { background: #2c2c2c; }
+#wifi .sub, #wifi .dim { color: #b8b8b8; font-size: 0.85em; }
+#wifi .section { color: #8ab4f8; font-weight: bold; font-size: 0.85em; padding: 16px 20px 6px 20px; }
+#wifi .empty { color: #909090; padding: 40px; }
+#wifi .error { color: #ff7b72; padding: 8px 20px; }
+#wifi .ssid { font-weight: bold; }
+#wifi button.row { background: #2c2c2c; border: none; border-radius: 0; padding: 0 16px;
+                   margin: 0 0 2px 0; min-height: 104px; }
+#wifi button.row.current { background: #283d5a; }
+#wifi button.row:active { background: #3584e4; }
+#wifi button.bottom, #wifi button.action { background: #2c2c2c; border: none; border-radius: 0;
+                   min-height: 96px; color: #f0f0f0; font-weight: bold; }
+#wifi button.bottom:active, #wifi button.action:active { background: #3584e4; }
+#wifi button.primary { background: #3584e4; }
+#wifi button.danger:active { background: #e01b24; }
+#wifi button.action { margin: 0 20px 2px 20px; }
+#wifi entry { min-height: 80px; font-size: 1.2em; padding: 0 16px; margin: 8px 20px;
+              background: #2c2c2c; color: #f0f0f0; border: 2px solid #3584e4; border-radius: 6px; }
+#wifi checkbutton { padding: 8px 20px; }
+#wifi checkbutton label { color: #f0f0f0; }
+#wifi switch { min-width: 96px; min-height: 48px; margin-right: 20px; }
+#wifi switch slider { min-width: 48px; min-height: 48px; }
+"""
+
+
+# ---------------------------------------------------------------- wpa_cli backend
+def wpa(*args, timeout=5):
+    try:
+        r = subprocess.run(["wpa_cli", "-i", IF] + [str(a) for a in args],
+                           capture_output=True, text=True, timeout=timeout)
+        return r.stdout.strip() if r.returncode == 0 else None
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+
+
+def unescape(s):
+    """wpa_cli prints SSIDs with \\xNN / \\" escapes"""
+    try:
+        return re.sub(rb"\\x([0-9a-fA-F]{2})", lambda m: bytes([int(m.group(1), 16)]),
+                      s.encode("latin-1", "backslashreplace")).replace(b'\\"', b'"').replace(
+                          b"\\\\", b"\\").decode("utf-8", "replace")
+    except Exception:
+        return s
+
+
+def status():
+    out = wpa("status")
+    if out is None:
+        return None
+    d = {}
+    for line in out.splitlines():
+        k, _, v = line.partition("=")
+        d[k] = v
+    if "ssid" in d:
+        d["ssid"] = unescape(d["ssid"])
+    return d
+
+
+def scan_results():
+    out = wpa("scan_results") or ""
+    best = {}
+    for line in out.splitlines()[1:]:
+        p = line.split("\t")
+        if len(p) < 5 or not p[4] or p[4].startswith("\\x00"):
+            continue
+        ssid = unescape(p[4])
+        try:
+            sig, freq = int(p[2]), int(p[1])
+        except ValueError:
+            continue
+        if ssid not in best or sig > best[ssid]["signal"]:
+            best[ssid] = {"ssid": ssid, "signal": sig, "freq": freq, "flags": p[3], "bssid": p[0]}
+    return sorted(best.values(), key=lambda n: -n["signal"])
+
+
+def saved_networks():
+    out = wpa("list_networks") or ""
+    nets = {}
+    for line in out.splitlines()[1:]:
+        p = line.split("\t")
+        if len(p) >= 2:
+            nets[unescape(p[1])] = {"id": p[0], "flags": p[3] if len(p) > 3 else ""}
+    return nets
+
+
+def security(flags):
+    if "SAE" in flags and "PSK" not in flags:
+        return "sae"
+    if "PSK" in flags:
+        return "psk"
+    if "EAP" in flags:
+        return "eap"
+    if "WEP" in flags:
+        return "wep"
+    return "open"
+
+
+def bars(sig):
+    return 4 if sig >= -55 else 3 if sig >= -65 else 2 if sig >= -75 else 1 if sig >= -85 else 0
+
+
+SIGNAL_ICONS = ["network-wireless-signal-none-symbolic", "network-wireless-signal-weak-symbolic",
+                "network-wireless-signal-ok-symbolic", "network-wireless-signal-good-symbolic",
+                "network-wireless-signal-excellent-symbolic"]
+SIG_TEXT = ["Mycket svag", "Svag", "Okej", "Bra", "Utmärkt"]
+
+
+def ip_addr():
+    try:
+        out = subprocess.run(["ip", "-4", "-o", "addr", "show", IF], capture_output=True, text=True).stdout
+        m = re.search(r"inet (\d+\.\d+\.\d+\.\d+)", out)
+        return m.group(1) if m else None
+    except OSError:
+        return None
+
+
+def band(freq):
+    return "5 GHz" if freq >= 4900 else "2,4 GHz"
+
+
+# ---------------------------------------------------------------- UI
+class WifiWindow(Gtk.Window):
+    def __init__(self):
+        super().__init__(title="Wi-Fi")
+        self.set_name("wifi")
+        self.set_icon_name("network-wireless")
+        self.set_decorated(False)        # own header row (title + on/off switch) instead of the title bar
+        self.connect("delete-event", lambda *a: Gtk.main_quit())
+        self.connect("key-press-event", self.on_key)
+        prov = Gtk.CssProvider()
+        prov.load_from_data(CSS)
+        Gtk.StyleContext.add_provider_for_screen(Gdk.Screen.get_default(), prov,
+                                                 Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+        self.theme = Gtk.IconTheme.get_default()
+        self.connecting = None      # {"ssid", "id", "new", "ticks"} while waiting for a connection
+        self.message = None         # (text, is_error) shown under the status card
+        self.results = []
+
+        self.stack = Gtk.Stack(transition_type=Gtk.StackTransitionType.SLIDE_LEFT_RIGHT, transition_duration=150)
+        self.add(self.stack)
+        self.stack.add_named(self.build_list_page(), "list")
+        self.stack.add_named(self.build_password_page(), "password")
+        self.stack.add_named(self.build_detail_page(), "detail")
+        self.stack.show_all()
+
+        self.refresh()
+        self.scan()
+        GLib.timeout_add_seconds(2, self.tick)
+        GLib.timeout_add_seconds(15, self.periodic_scan)
+
+    # ---- pages
+    def head(self, text):
+        l = Gtk.Label(label=text, xalign=0, ellipsize=Pango.EllipsizeMode.END)
+        l.get_style_context().add_class("head")
+        return l
+
+    def build_list_page(self):
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        top = Gtk.Box()
+        top.pack_start(self.head("Wi-Fi"), True, True, 0)
+        self.switch = Gtk.Switch(valign=Gtk.Align.CENTER)
+        self.switch_handler = self.switch.connect("state-set", self.on_switch)
+        top.pack_end(self.switch, False, False, 0)
+        box.pack_start(top, False, False, 0)
+
+        self.status_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        self.status_box.get_style_context().add_class("status")
+        self.status_l1 = Gtk.Label(xalign=0, ellipsize=Pango.EllipsizeMode.END)
+        self.status_l1.get_style_context().add_class("ssid")
+        self.status_l2 = Gtk.Label(xalign=0, ellipsize=Pango.EllipsizeMode.END)
+        self.status_l2.get_style_context().add_class("sub")
+        self.status_box.pack_start(self.status_l1, False, False, 0)
+        self.status_box.pack_start(self.status_l2, False, False, 0)
+        box.pack_start(self.status_box, False, False, 0)
+        self.msg = Gtk.Label(xalign=0, wrap=True)
+        box.pack_start(self.msg, False, False, 0)
+
+        sw = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER)
+        sw.set_kinetic_scrolling(True)
+        box.pack_start(sw, True, True, 0)
+        self.list = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        sw.add(self.list)
+
+        bottom = Gtk.Box(homogeneous=True, spacing=2)
+        self.rescan_btn = Gtk.Button(label="Sök igen")
+        self.rescan_btn.get_style_context().add_class("bottom")
+        self.rescan_btn.connect("clicked", lambda b: self.scan())
+        hidden = Gtk.Button(label="Dolt nätverk")
+        hidden.get_style_context().add_class("bottom")
+        hidden.connect("clicked", lambda b: self.ask_password(None, "psk"))
+        close = Gtk.Button(label="Stäng")
+        close.get_style_context().add_class("bottom")
+        close.connect("clicked", lambda b: Gtk.main_quit())
+        for b in (self.rescan_btn, hidden, close):
+            bottom.pack_start(b, True, True, 0)
+        box.pack_end(bottom, False, False, 0)
+        return box
+
+    def build_password_page(self):
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        self.pw_head = self.head("")
+        box.pack_start(self.pw_head, False, False, 0)
+        # the on-screen keyboard docks over the bottom 420 px: keep everything near the top
+        self.ssid_label = Gtk.Label(label="Nätverkets namn (SSID)", xalign=0)
+        self.ssid_label.get_style_context().add_class("section")
+        self.ssid_entry = Gtk.Entry()
+        box.pack_start(self.ssid_label, False, False, 0)
+        box.pack_start(self.ssid_entry, False, False, 0)
+        l = Gtk.Label(label="Lösenord", xalign=0)
+        l.get_style_context().add_class("section")
+        box.pack_start(l, False, False, 0)
+        self.pw_entry = Gtk.Entry(visibility=False, input_purpose=Gtk.InputPurpose.PASSWORD)
+        self.pw_entry.connect("activate", lambda e: self.on_password_ok(None))
+        self.pw_entry.connect("changed", self.on_pw_changed)
+        box.pack_start(self.pw_entry, False, False, 0)
+        show = Gtk.CheckButton(label="Visa lösenord")
+        show.connect("toggled", lambda c: self.pw_entry.set_visibility(c.get_active()))
+        self.show_pw = show
+        box.pack_start(show, False, False, 0)
+        self.pw_hint = Gtk.Label(xalign=0, wrap=True)
+        self.pw_hint.get_style_context().add_class("dim")
+        self.pw_hint.set_margin_start(20)
+        box.pack_start(self.pw_hint, False, False, 0)
+        row = Gtk.Box(homogeneous=True, spacing=2, margin_top=16)
+        cancel = Gtk.Button(label="Avbryt")
+        cancel.get_style_context().add_class("bottom")
+        cancel.connect("clicked", lambda b: self.show_list())
+        self.pw_ok = Gtk.Button(label="Anslut")
+        self.pw_ok.get_style_context().add_class("bottom")
+        self.pw_ok.get_style_context().add_class("primary")
+        self.pw_ok.connect("clicked", self.on_password_ok)
+        row.pack_start(cancel, True, True, 0)
+        row.pack_start(self.pw_ok, True, True, 0)
+        box.pack_start(row, False, False, 0)
+        return box
+
+    def build_detail_page(self):
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        self.det_head = self.head("")
+        box.pack_start(self.det_head, False, False, 0)
+        self.det_info = Gtk.Label(xalign=0, wrap=True)
+        self.det_info.get_style_context().add_class("sub")
+        self.det_info.set_margin_start(20)
+        self.det_info.set_margin_bottom(20)
+        box.pack_start(self.det_info, False, False, 0)
+        self.det_connect = Gtk.Button(label="Anslut")
+        self.det_disconnect = Gtk.Button(label="Koppla från")
+        self.det_forget = Gtk.Button(label="Glöm nätverket")
+        for b in (self.det_connect, self.det_disconnect, self.det_forget):
+            b.get_style_context().add_class("action")
+            box.pack_start(b, False, False, 0)
+        self.det_forget.get_style_context().add_class("danger")
+        self.det_connect.connect("clicked", lambda b: self.connect_saved(self.det_net))
+        self.det_disconnect.connect("clicked", lambda b: self.disconnect())
+        self.det_forget.connect("clicked", lambda b: self.forget(self.det_net))
+        back = Gtk.Button(label="Tillbaka")
+        back.get_style_context().add_class("bottom")
+        back.connect("clicked", lambda b: self.show_list())
+        box.pack_end(back, False, False, 0)
+        return box
+
+    # ---- helpers
+    def icon(self, name, size=ICON):
+        if not self.theme.has_icon(name):
+            name = "network-wireless-symbolic"
+        img = Gtk.Image.new_from_icon_name(name, Gtk.IconSize.DIALOG)
+        img.set_pixel_size(size)
+        return img
+
+    def set_message(self, text, error=False):
+        self.message = (text, error) if text else None
+        ctx = self.msg.get_style_context()
+        ctx.remove_class("error")
+        ctx.remove_class("dim")
+        if text:
+            ctx.add_class("error" if error else "dim")
+            self.msg.set_margin_start(0 if error else 20)
+            self.msg.set_margin_top(8)
+            self.msg.set_margin_bottom(4)
+        self.msg.set_text(text or "")
+        self.msg.set_visible(bool(text))
+
+    def show_list(self):
+        self.stack.set_visible_child_name("list")
+        self.refresh()
+
+    def on_key(self, w, e):
+        if e.keyval == Gdk.KEY_Escape:
+            if self.stack.get_visible_child_name() != "list":
+                self.show_list()
+            else:
+                Gtk.main_quit()
+        return False
+
+    def bring_to_front(self):
+        self.show_list()
+        self.present()
+        self.scan()
+        return True
+
+    # ---- state
+    def wifi_off(self):
+        return os.path.exists(OFF)
+
+    def refresh(self):
+        off = self.wifi_off()
+        st = None if off else status()
+        self.switch.handler_block(self.switch_handler)
+        self.switch.set_active(not off)
+        self.switch.handler_unblock(self.switch_handler)
+        self.rescan_btn.set_sensitive(st is not None)
+        ctx = self.status_box.get_style_context()
+        self.current = None
+        if off:
+            ctx.add_class("off")
+            self.status_l1.set_text("Wi-Fi är avstängt")
+            self.status_l2.set_text("Slå på med knappen uppe till höger")
+        elif st is None:
+            ctx.add_class("off")
+            self.status_l1.set_text("Wi-Fi startar…")
+            self.status_l2.set_text("Väntar på wpa_supplicant")
+        elif st.get("wpa_state") == "COMPLETED":
+            ctx.remove_class("off")
+            self.current = st.get("ssid")
+            ip = st.get("ip_address") or ip_addr()
+            freq = int(st.get("freq", "0") or 0)
+            self.status_l1.set_text("Ansluten till " + self.current)
+            self.status_l2.set_text("  ·  ".join(x for x in (ip or "Hämtar IP-adress…", band(freq) if freq else "") if x))
+        else:
+            ctx.add_class("off")
+            state = st.get("wpa_state", "")
+            if self.connecting:
+                self.status_l1.set_text("Ansluter till " + self.connecting["ssid"] + "…")
+                self.status_l2.set_text({"ASSOCIATING": "Kontaktar routern", "ASSOCIATED": "Kontaktar routern",
+                                         "4WAY_HANDSHAKE": "Kontrollerar lösenordet",
+                                         "GROUP_HANDSHAKE": "Kontrollerar lösenordet"}.get(state, "Söker"))
+            else:
+                self.status_l1.set_text("Inte ansluten")
+                self.status_l2.set_text("Välj ett nätverk nedan" if state != "SCANNING" else "Söker…")
+        self.fill_list(off, st)
+        return False
+
+    def fill_list(self, off, st):
+        saved = saved_networks() if st is not None and not off else {}
+        seen = set()
+        nets = []
+        for n in ([] if off else self.results):
+            n = dict(n)
+            n["saved"] = saved.get(n["ssid"])
+            nets.append(n)
+            seen.add(n["ssid"])
+        nets.sort(key=lambda n: (n["ssid"] != self.current, not n["saved"], -n["signal"]))
+        # rebuild only when something visible changed (a rebuild resets the scroll position)
+        sig = (off, st is None, self.current, self.connecting and self.connecting["ssid"],
+               tuple((n["ssid"], bars(n["signal"]), n["flags"], n["freq"]) for n in nets),
+               tuple(sorted((s, v["flags"]) for s, v in saved.items())))
+        if sig == getattr(self, "list_sig", None):
+            return
+        self.list_sig = sig
+        for c in self.list.get_children():
+            c.destroy()
+        if off:
+            self.list.show_all()
+            return
+        if nets:
+            self.section("Nätverk i närheten")
+            for n in nets:
+                self.list.pack_start(self.row(n), False, False, 0)
+        out_of_range = [s for s in saved if s not in seen]
+        if out_of_range:
+            self.section("Sparade, inte i närheten")
+            for s in sorted(out_of_range, key=str.lower):
+                self.list.pack_start(self.row({"ssid": s, "saved": saved[s], "signal": None,
+                                               "flags": "", "freq": 0}), False, False, 0)
+        if not nets and not out_of_range:
+            l = Gtk.Label(label="Söker efter nätverk…" if st is not None else "")
+            l.get_style_context().add_class("empty")
+            self.list.pack_start(l, False, False, 0)
+        self.list.show_all()
+
+    def section(self, text):
+        l = Gtk.Label(label=text, xalign=0)
+        l.get_style_context().add_class("section")
+        self.list.pack_start(l, False, False, 0)
+
+    def row(self, n):
+        b = Gtk.Button()
+        b.get_style_context().add_class("row")
+        if n["ssid"] == self.current:
+            b.get_style_context().add_class("current")
+        inner = Gtk.Box(spacing=18)
+        if n["signal"] is None:
+            inner.pack_start(self.icon("network-wireless-offline-symbolic"), False, False, 0)
+        else:
+            inner.pack_start(self.icon(SIGNAL_ICONS[bars(n["signal"])]), False, False, 0)
+        tb = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, valign=Gtk.Align.CENTER)
+        la = Gtk.Label(label=n["ssid"], xalign=0, ellipsize=Pango.EllipsizeMode.END)
+        la.get_style_context().add_class("ssid")
+        tb.pack_start(la, False, False, 0)
+        sec = security(n["flags"]) if n["flags"] else None
+        parts = []
+        if n["ssid"] == self.current:
+            parts.append("Ansluten")
+        elif self.connecting and self.connecting["ssid"] == n["ssid"]:
+            parts.append("Ansluter…")
+        elif n["saved"]:
+            parts.append("Sparat" + (" – fel lösenord?" if "TEMP-DISABLED" in n["saved"]["flags"] else ""))
+        if sec:
+            parts.append({"open": "Öppet", "psk": "Lösenord", "sae": "WPA3", "eap": "Företag (stöds ej)",
+                          "wep": "WEP (stöds ej)"}[sec])
+        if n["freq"]:
+            parts.append(band(n["freq"]))
+        lt = Gtk.Label(label="  ·  ".join(parts), xalign=0, ellipsize=Pango.EllipsizeMode.END)
+        lt.get_style_context().add_class("sub")
+        tb.pack_start(lt, False, False, 0)
+        inner.pack_start(tb, True, True, 0)
+        if sec and sec != "open":
+            inner.pack_end(self.icon("changes-prevent-symbolic", 28), False, False, 0)
+        b.add(inner)
+        b.connect("clicked", lambda _b: self.on_row(n))
+        return b
+
+    # ---- actions
+    def on_row(self, n):
+        self.set_message(None)
+        if n["saved"] or n["ssid"] == self.current:
+            self.show_detail(n)
+            return
+        sec = security(n["flags"])
+        if sec in ("eap", "wep"):
+            self.set_message("%s använder %s, som inte stöds här än." %
+                             (n["ssid"], "företagsinloggning (802.1X)" if sec == "eap" else "WEP"), True)
+            return
+        if sec == "open":
+            self.connect_new(n["ssid"], "open", None)
+        else:
+            self.ask_password(n["ssid"], sec)
+
+    def show_detail(self, n):
+        self.det_net = n
+        self.det_head.set_text(n["ssid"])
+        cur = n["ssid"] == self.current
+        info = []
+        if cur:
+            st = status() or {}
+            info.append("Ansluten")
+            ip = st.get("ip_address") or ip_addr()
+            if ip:
+                info.append("IP-adress: " + ip)
+        if n["signal"] is not None:
+            info.append("Signal: %s (%d dBm), %s" % (SIG_TEXT[bars(n["signal"])], n["signal"], band(n["freq"])))
+        else:
+            info.append("Inte i närheten just nu")
+        if n["saved"] and "TEMP-DISABLED" in n["saved"]["flags"]:
+            info.append("Senaste försöket misslyckades – fel lösenord? Glöm nätverket och anslut igen.")
+        self.det_info.set_text("\n".join(info))
+        self.det_connect.set_visible(not cur and n["saved"] is not None and n["signal"] is not None)
+        self.det_disconnect.set_visible(cur)
+        self.det_forget.set_visible(n["saved"] is not None)
+        self.stack.set_visible_child_name("detail")
+
+    def ask_password(self, ssid, sec):
+        self.pw_ssid, self.pw_sec = ssid, sec
+        hidden = ssid is None
+        self.pw_head.set_text("Dolt nätverk" if hidden else ssid)
+        self.ssid_label.set_visible(hidden)
+        self.ssid_entry.set_visible(hidden)
+        self.ssid_entry.set_text("")
+        self.pw_entry.set_text("")
+        self.show_pw.set_active(False)
+        self.pw_hint.set_text("Lämna tomt om nätverket är öppet." if hidden else "")
+        self.on_pw_changed(self.pw_entry)
+        self.stack.set_visible_child_name("password")
+        (self.ssid_entry if hidden else self.pw_entry).grab_focus()
+
+    def on_pw_changed(self, e):
+        pw = self.pw_entry.get_text()
+        ok = 8 <= len(pw.encode()) <= 63 or (self.pw_ssid is None and pw == "")
+        self.pw_ok.set_sensitive(ok)
+        if self.pw_ssid is not None:
+            self.pw_hint.set_text("" if ok or not pw else "Lösenordet ska vara 8–63 tecken.")
+
+    def on_password_ok(self, _b):
+        if not self.pw_ok.get_sensitive():
+            return
+        ssid = self.pw_ssid
+        if ssid is None:
+            ssid = self.ssid_entry.get_text().strip()
+            if not ssid:
+                self.ssid_entry.grab_focus()
+                return
+        pw = self.pw_entry.get_text()
+        sec = self.pw_sec if pw else "open"
+        self.show_list()
+        self.connect_new(ssid, sec, pw, hidden=self.pw_ssid is None)
+
+    def connect_new(self, ssid, sec, pw, hidden=False):
+        nid = wpa("add_network")
+        if nid is None or not nid.isdigit():
+            self.set_message("Kunde inte prata med wpa_supplicant.", True)
+            return
+        ok = wpa("set_network", nid, "ssid", ssid.encode().hex()) == "OK"
+        if sec == "open":
+            ok &= wpa("set_network", nid, "key_mgmt", "NONE") == "OK"
+        elif sec == "sae":
+            ok &= wpa("set_network", nid, "key_mgmt", "SAE") == "OK"
+            ok &= wpa("set_network", nid, "ieee80211w", "2") == "OK"
+            ok &= wpa("set_network", nid, "sae_password", '"%s"' % pw) == "OK"
+        else:
+            ok &= wpa("set_network", nid, "key_mgmt", "WPA-PSK") == "OK"
+            ok &= wpa("set_network", nid, "psk", '"%s"' % pw) == "OK"
+        if hidden:
+            ok &= wpa("set_network", nid, "scan_ssid", "1") == "OK"
+        if not ok:
+            wpa("remove_network", nid)
+            self.set_message("Ogiltigt nätverksnamn eller lösenord.", True)
+            return
+        self.start_connect(ssid, nid, new=True)
+
+    def connect_saved(self, n):
+        self.show_list()
+        self.start_connect(n["ssid"], n["saved"]["id"], new=False)
+
+    def start_connect(self, ssid, nid, new):
+        self.set_message(None)
+        wpa("select_network", nid)          # disables the others until enable_network all below
+        self.connecting = {"ssid": ssid, "id": nid, "new": new, "ticks": 0, "seen_hs": False}
+        self.refresh()
+
+    def finish_connect(self, ok, why=None):
+        c = self.connecting
+        self.connecting = None
+        if ok:
+            wpa("enable_network", "all")
+            wpa("save_config")
+            subprocess.Popen([HELPER, "dhcp"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            self.set_message(None)
+        else:
+            if c["new"]:
+                wpa("remove_network", c["id"])
+            wpa("enable_network", "all")
+            wpa("reassociate")
+            self.set_message("Kunde inte ansluta till %s: %s" % (c["ssid"], why), True)
+        self.refresh()
+
+    def tick(self):
+        if self.stack.get_visible_child_name() != "list":
+            return True
+        if self.connecting:
+            c = self.connecting
+            c["ticks"] += 1
+            st = status() or {}
+            state = st.get("wpa_state", "")
+            if state == "COMPLETED" and st.get("ssid") == c["ssid"]:
+                self.finish_connect(True)
+                return True
+            if state in ("4WAY_HANDSHAKE", "GROUP_HANDSHAKE"):
+                c["seen_hs"] = True
+            flags = (saved_networks().get(c["ssid"]) or {}).get("flags", "")
+            if "TEMP-DISABLED" in flags:
+                self.finish_connect(False, "fel lösenord?" if c["seen_hs"] else "routern svarar inte")
+                return True
+            if c["ticks"] >= 15:            # 30 s
+                self.finish_connect(False, "fel lösenord?" if c["seen_hs"] else "hittades inte eller svarar inte")
+                return True
+        self.refresh()
+        return True
+
+    def scan(self):
+        if self.wifi_off():
+            return False
+        wpa("scan")
+        GLib.timeout_add(3500, self.collect)
+        return False
+
+    def collect(self):
+        r = scan_results()
+        if r or not self.results:
+            self.results = r
+        if self.stack.get_visible_child_name() == "list":
+            self.refresh()
+        return False
+
+    def periodic_scan(self):
+        if self.get_visible() and not self.connecting:
+            self.scan()
+        return True
+
+    def disconnect(self):
+        wpa("disconnect")
+        self.show_list()
+        self.set_message("Frånkopplad. Ansluter igen automatiskt efter omstart eller när du väljer ett nätverk.")
+
+    def forget(self, n):
+        wpa("remove_network", n["saved"]["id"])
+        wpa("save_config")
+        if n["ssid"] == self.current:
+            wpa("reassociate")
+        self.show_list()
+        self.set_message("%s glömdes." % n["ssid"])
+
+    def on_switch(self, sw, state):
+        sw.set_sensitive(False)
+        self.results = []
+        self.set_message("Slår på Wi-Fi…" if state else "Stänger av Wi-Fi…")
+        p = subprocess.Popen([HELPER, "on" if state else "off"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+        def done():
+            if p.poll() is None:
+                return True
+            sw.set_sensitive(True)
+            self.set_message(None)
+            self.refresh()
+            if state:
+                GLib.timeout_add(2000, self.scan)
+            return False
+        GLib.timeout_add(300, done)
+        return False
+
+
+def main():
+    try:
+        with open(PIDFILE, "w") as f:
+            f.write(str(os.getpid()))
+    except OSError:
+        pass
+    GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGTERM, lambda *a: Gtk.main_quit() or False)
+    w = WifiWindow()
+    GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGUSR1, w.bring_to_front)
+    w.maximize()
+    w.show()
+    w.set_message(None)
+    Gtk.main()
+    try:
+        if int(open(PIDFILE).read()) == os.getpid():
+            os.unlink(PIDFILE)
+    except (OSError, ValueError):
+        pass
+
+
+if __name__ == "__main__":
+    main()

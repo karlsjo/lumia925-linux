@@ -53,3 +53,4 @@ zImage*
 .vs/
 /re/hives/
 /re/win-power/
+kernel-slim/wg-modules/

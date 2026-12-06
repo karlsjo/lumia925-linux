@@ -1,0 +1,21 @@
+#!/bin/sh
+# Lumia 925: add the Wi-Fi icon (genmon plugin-21 running /usr/local/bin/lumia-wifi-status) to the
+# top panel, just before the battery (plugin-20). Run once inside the XFCE session or over SSH.
+if [ -z "$DBUS_SESSION_BUS_ADDRESS" ]; then
+    P=$(pgrep -x xfce4-session | head -1)
+    [ -n "$P" ] || { echo "no XFCE session running"; exit 1; }
+    eval "$(tr '\0' '\n' < /proc/$P/environ | grep -E '^(DISPLAY|XAUTHORITY|DBUS_SESSION_BUS_ADDRESS)=' | sed 's/^/export /')"
+fi
+x() { xfconf-query -c xfce4-panel -p "$1" -n -t "$2" -s "$3" 2>/dev/null || xfconf-query -c xfce4-panel -p "$1" -s "$3"; }
+x /plugins/plugin-21 string genmon
+x /plugins/plugin-21/command string /usr/local/bin/lumia-wifi-status
+x /plugins/plugin-21/use-label bool false
+x /plugins/plugin-21/text string ""
+x /plugins/plugin-21/update-period int 10000
+x /plugins/plugin-21/enable-single-row bool true
+# same order as lumia-phone-ui, with 21 (Wi-Fi) before 20 (battery)
+xfconf-query -c xfce4-panel -p /panels/panel-1/plugin-ids -rR
+xfconf-query -c xfce4-panel -p /panels/panel-1/plugin-ids -n \
+    -t int -s 1 -t int -s 13 -t int -s 14 -t int -s 16 \
+    -t int -s 2 -t int -s 3 -t int -s 6 -t int -s 21 -t int -s 20 -t int -s 8 -t int -s 10
+xfce4-panel -r

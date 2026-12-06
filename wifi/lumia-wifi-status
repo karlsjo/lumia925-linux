@@ -1,0 +1,20 @@
+#!/bin/sh
+# Lumia 925: Wi-Fi icon for the XFCE panel (xfce4-genmon-plugin 4.2, <icon> tags). Tap = /usr/local/bin/lumia-wifi.
+# Empty tooltip: on the touch screen a tap leaves a tooltip stuck on screen, and without <tool> genmon
+# shows its own (command + period). The app shows the details.
+L=$(iw dev wlan0 link 2>/dev/null)
+CLICK="<iconclick>/usr/local/bin/lumia-wifi</iconclick>"
+if [ -e /etc/lumia-wifi-off ]; then
+    I=offline
+elif [ "${L#Connected}" != "$L" ]; then
+    SIG=$(echo "$L" | sed -n 's/^[[:space:]]*signal: \(-\{0,1\}[0-9]*\).*/\1/p')
+    SIG=${SIG:--100}
+    if   [ $SIG -ge -55 ]; then I=signal-excellent
+    elif [ $SIG -ge -65 ]; then I=signal-good
+    elif [ $SIG -ge -75 ]; then I=signal-ok
+    elif [ $SIG -ge -85 ]; then I=signal-weak
+    else I=signal-none; fi
+else
+    I=acquiring
+fi
+echo "<icon>network-wireless-$I-symbolic</icon>$CLICK<tool></tool>"
