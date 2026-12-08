@@ -1,0 +1,36 @@
+#!/bin/sh
+# Wall clock from the PM8921 RTC, which Linux can read but not set (rtc-pm8xxx: write -> ENODEV,
+# the RTC belongs to Windows/TZ). Like Android on Qualcomm phones, keep the difference between real
+# time and the RTC in a file:
+#   lumia-rtctime save     after NTP has set the clock: store  wall time - RTC  (+ wall time)
+#   lumia-rtctime restore  at boot: wall time = RTC + stored offset
+# The RTC keeps running across reboots and power-off (main battery). If it was reset (battery out),
+# RTC + offset falls before the last saved time; then the last saved time is used instead
+# (too early, but not 1970) and NTP corrects it once the network is up.
+STATE=/var/lib/lumia-rtc-offset      # "offset saved_wall_time"
+RTC=/sys/class/rtc/rtc0/since_epoch
+
+rtc=$(cat $RTC 2>/dev/null) || { echo "lumia-rtctime: no RTC"; exit 1; }
+now=$(date +%s)
+
+case $1 in
+save)
+    # only a network-set clock is worth saving
+    [ "$now" -gt 1700000000 ] || { echo "lumia-rtctime: clock not set ($now), not saving"; exit 1; }
+    mkdir -p "${STATE%/*}"
+    echo "$((now - rtc)) $now" > $STATE.new && mv $STATE.new $STATE && sync $STATE 2>/dev/null
+    echo "lumia-rtctime: saved offset $((now - rtc)) s (rtc $rtc)"
+    ;;
+restore)
+    [ "$now" -gt 1700000000 ] && { echo "lumia-rtctime: clock already set, leaving it"; exit 0; }
+    read off saved < $STATE 2>/dev/null || { echo "lumia-rtctime: no saved offset yet"; exit 1; }
+    t=$((rtc + off))
+    if [ "$t" -lt "$saved" ]; then
+        echo "lumia-rtctime: RTC was reset (rtc $rtc), using last saved time"
+        t=$saved
+    fi
+    date -s "@$t" >/dev/null && echo "lumia-rtctime: clock set from RTC: $(date)"
+    ;;
+*)
+    echo "usage: $0 save|restore" >&2; exit 1 ;;
+esac

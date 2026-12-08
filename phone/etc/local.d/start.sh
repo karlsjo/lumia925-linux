@@ -7,6 +7,10 @@ exec >> /var/log/wifi.log 2>&1
 # /init starts this without PATH; python daemons (subprocess) would then only search /bin:/usr/bin
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 
+# Clock: the RTC cannot be set from Linux, so the time comes from RTC + the offset saved at the
+# last NTP sync (/usr/local/sbin/lumia-rtctime, /var/lib/lumia-rtc-offset). NTP below corrects it.
+[ -x /usr/local/sbin/lumia-rtctime ] && /usr/local/sbin/lumia-rtctime restore
+
 # Crash logging (ramoops in DTB at 0x88c00000): panic on RCU stall/oops so the kernel reboots itself
 # (panic=3 on cmdline) and the log survives in /sys/fs/pstore. Settings: /etc/sysctl.d/90-lumia-panic.conf
 sysctl -q -p /etc/sysctl.d/90-lumia-panic.conf
@@ -91,10 +95,11 @@ part() { for u in /sys/class/block/mmcblk0p*/uevent; do grep -q "^PARTNAME=$1$" 
 for i in $(seq 1 60); do ip link show usb0 >/dev/null 2>&1 && break; sleep 1; done
 ip route del default via 192.168.42.2 dev usb0 2>/dev/null; ip route del default via 192.168.42.2 dev usb0 2>/dev/null
 ip route add default via 192.168.42.2 dev usb0 metric 400 2>/dev/null
-# Lumia 925: set the clock over USB/Wi-Fi internet. Linux cannot write the Windows-owned RTC,
-# so the clock starts at 1970 on every boot. Retries for 5 minutes until the network is up.
+# Lumia 925: set the clock over USB/Wi-Fi internet. Linux cannot write the Windows-owned RTC;
+# lumia-rtctime (top) restores the time from RTC + saved offset, NTP corrects it and saves a new
+# offset. Retries for 5 minutes until the network is up.
 ( for i in $(seq 1 30); do
-    ntpd -n -q -p se.pool.ntp.org >/dev/null 2>&1 && { echo "time synced: $(date)"; break; }
+    ntpd -n -q -p se.pool.ntp.org >/dev/null 2>&1 && { echo "time synced: $(date)"; lumia-rtctime save; break; }
     sleep 10
   done ) &
 
