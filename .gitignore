@@ -54,3 +54,8 @@ zImage*
 /re/hives/
 /re/win-power/
 kernel-slim/wg-modules/
+
+# modem: proprietary firmware and per-phone EFS/IMEI backups
+/modem/fw/
+/modem/efs-backup/
+/modem/out/

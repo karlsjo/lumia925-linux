@@ -1,0 +1,88 @@
+--- a/net/qrtr/smd.c
++++ b/net/qrtr/smd.c
+@@ -10,12 +10,53 @@
+ 
+ #include "qrtr.h"
+ 
++#define QRTR_SMD_STREAM_BUF	16384
++#define QRTR_V1_HDR_LEN		32
++
+ struct qrtr_smd_dev {
+ 	struct qrtr_endpoint ep;
+ 	struct rpmsg_endpoint *channel;
+ 	struct device *dev;
++	/* stream channel (MSM8960 modem "IPCROUTER"): reassembly buffer */
++	bool stream;
++	u8 *rxbuf;
++	size_t rxlen;
+ };
+ 
++/* split an IPC router v1 byte stream into packets */
++static int qcom_smd_qrtr_stream_rx(struct qrtr_smd_dev *qdev, const void *data, int len)
++{
++	if (qdev->rxlen + len > QRTR_SMD_STREAM_BUF) {
++		dev_err(qdev->dev, "stream overflow (%zu + %d), resync\n", qdev->rxlen, len);
++		qdev->rxlen = 0;
++		return 0;
++	}
++	memcpy(qdev->rxbuf + qdev->rxlen, data, len);
++	qdev->rxlen += len;
++
++	while (qdev->rxlen >= QRTR_V1_HDR_LEN) {
++		const __le32 *hdr = (const __le32 *)qdev->rxbuf;
++		u32 ver = le32_to_cpu(hdr[0]), size = le32_to_cpu(hdr[5]);
++		size_t pkt;
++		int rc;
++
++		if (ver != 1 || size > QRTR_SMD_STREAM_BUF - QRTR_V1_HDR_LEN) {
++			dev_err(qdev->dev, "bad stream header (ver %u size %u), resync\n", ver, size);
++			qdev->rxlen = 0;
++			break;
++		}
++		pkt = QRTR_V1_HDR_LEN + ALIGN(size, 4);
++		if (qdev->rxlen < pkt)
++			break;
++		rc = qrtr_endpoint_post(&qdev->ep, qdev->rxbuf, pkt);
++		if (rc)
++			dev_err(qdev->dev, "ipcrouter packet type %u dropped: %d\n", le32_to_cpu(hdr[1]), rc);
++		qdev->rxlen -= pkt;
++		memmove(qdev->rxbuf, qdev->rxbuf + pkt, qdev->rxlen);
++	}
++	return 0;
++}
++
+ /* from smd to qrtr */
+ static int qcom_smd_qrtr_callback(struct rpmsg_device *rpdev,
+ 				  void *data, int len, void *priv, u32 addr)
+@@ -26,6 +67,9 @@
+ 	if (!qdev)
+ 		return -EAGAIN;
+ 
++	if (qdev->stream)
++		return qcom_smd_qrtr_stream_rx(qdev, data, len);
++
+ 	rc = qrtr_endpoint_post(&qdev->ep, data, len);
+ 	if (rc == -EINVAL) {
+ 		dev_err(qdev->dev, "invalid ipcrouter packet\n");
+@@ -68,6 +112,13 @@
+ 	qdev->channel = rpdev->ept;
+ 	qdev->dev = &rpdev->dev;
+ 	qdev->ep.xmit = qcom_smd_qrtr_send;
++	qdev->stream = rpdev->id.driver_data == 1;
++	if (qdev->stream) {
++		qdev->rxbuf = devm_kmalloc(&rpdev->dev, QRTR_SMD_STREAM_BUF, GFP_KERNEL);
++		if (!qdev->rxbuf)
++			return -ENOMEM;
++		dev_info(&rpdev->dev, "IPC router over SMD stream\n");
++	}
+ 
+ 	rc = qrtr_endpoint_register(&qdev->ep, QRTR_EP_NID_AUTO);
+ 	if (rc)
+@@ -91,6 +142,7 @@
+ 
+ static const struct rpmsg_device_id qcom_smd_qrtr_smd_match[] = {
+ 	{ "IPCRTR" },
++	{ .name = "IPCROUTER", .driver_data = 1 },	/* MSM8960 modem: stream channel */
+ 	{}
+ };
+ 
