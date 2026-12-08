@@ -38,4 +38,8 @@ else
 	echo "$now" > "$STAMP"
 fi
 flock -u 9
+# If memory runs out, the kernel should kill Firefox rather than X or the
+# desktop. Firefox gives its tab processes 100..167 itself but resets the main
+# process to 0 during startup, so raise it (pid stays $$ across exec) afterwards.
+(sleep 10; echo 300 > /proc/$$/oom_score_adj) >/dev/null 2>&1 </dev/null &
 exec "$FF" "$@"
