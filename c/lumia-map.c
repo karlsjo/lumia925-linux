@@ -230,6 +230,7 @@ static gboolean evict_one(gpointer k, gpointer v, gpointer d) {
 typedef struct {
     int modem;                   /* 0 = LOC service not found, 1 = talking to it */
     int fix;
+    int approx;                  /* intermediate report (session still in progress): rough position */
     double lat, lon;
     float acc;                   /* m, circular */
     int seen, used;              /* satellites in view (GSV) / used in the fix (GGA) */
@@ -239,14 +240,30 @@ typedef struct {
 
 static Gps gps;                   /* UI thread copy */
 
+/* zoom level at which the accuracy circle is ~250 px in radius (17 for good fixes) */
+static int zoom_for(double lat, double acc) {
+    if (acc <= 0) return 16;
+    double zz = log2(250.0 * 156543.03392 * cos(lat * M_PI / 180.0) / (acc * SCALE));
+    int r = (int)floor(zz);
+    return r < MINZ ? MINZ : r > 17 ? 17 : r;
+}
+
+static void set_zoom(int nz) {
+    double lat = y2lat(cy, z), lon = x2lon(cx, z);
+    z = nz;
+    set_center(lat, lon);
+}
+
 static void gps_update(void *d) {          /* UI thread */
     Gps *g = d;
     int first = g->fix && !gps.fix;
+    int sharpened = g->fix && !g->approx && gps.fix && gps.approx;
     gps = *g;
     g_free(g);
     if (gps.fix && follow) {
-        if (first && z < 15) z = 15;
+        if (first || sharpened) set_zoom(zoom_for(gps.lat, gps.acc));
         set_center(gps.lat, gps.lon);
+        view_dirty = 1;
     }
     lui_redraw();
 }
@@ -377,6 +394,11 @@ static gpointer gps_thread(gpointer unused) {
                 char *s = g_strndup((const char *)v, get_tlv(b, len, 0x01, &v));
                 Gps old = g;
                 parse_nmea(&g, s);
+                static gint64 last_gga;
+                if (strstr(s, "GGA") && now - last_gga > 10 * G_USEC_PER_SEC) {   /* debug log */
+                    last_gga = now;
+                    fprintf(stderr, "lumia-map: %s\n", g_strchomp(s));
+                }
                 g_free(s);
                 if (old.seen != g.seen || old.used != g.used) post_gps(&g);
             } else if (msg == 0x24) {
@@ -384,13 +406,29 @@ static gpointer gps_thread(gpointer unused) {
                 double lat, lon;
                 float acc = -1;
                 if (get_tlv(b, len, 0x01, &v) == 4) memcpy(&st, v, 4);
-                if (st == 0 && get_tlv(b, len, 0x10, &v) == 8) {
+                static gint64 last_pos_log;
+                if (now - last_pos_log > 10 * G_USEC_PER_SEC) {        /* debug log */
+                    double la = 0, lo = 0;
+                    float ac = -1;
+                    last_pos_log = now;
+                    if (get_tlv(b, len, 0x10, &v) == 8) memcpy(&la, v, 8);
+                    if (get_tlv(b, len, 0x11, &v) == 8) memcpy(&lo, v, 8);
+                    if (get_tlv(b, len, 0x12, &v) == 4) memcpy(&ac, v, 4);
+                    fprintf(stderr, "lumia-map: position report status %u lat %.5f lon %.5f acc %.0f\n",
+                            st, la, lo, ac);
+                }
+                /* status 0 = fix; 1 = in progress, whose intermediate reports already carry a rough
+                 * position (km accuracy) during a cold start */
+                if ((st == 0 || st == 1) && get_tlv(b, len, 0x10, &v) == 8) {
                     memcpy(&lat, v, 8);
                     if (get_tlv(b, len, 0x11, &v) != 8) continue;
                     memcpy(&lon, v, 8);
                     if (get_tlv(b, len, 0x12, &v) == 4) memcpy(&acc, v, 4);
+                    if (lat == 0 && lon == 0) continue;
+                    if (st == 1 && acc <= 0) continue;
                     if (get_tlv(b, len, 0x25, &v) == 8) memcpy(&g.utc_ms, v, 8);
-                    g.fix = 1; g.lat = lat; g.lon = lon; g.acc = acc; g.at = now;
+                    g.fix = 1; g.approx = st != 0;
+                    g.lat = lat; g.lon = lon; g.acc = acc; g.at = now;
                     post_gps(&g);
                 }
             }
@@ -416,12 +454,27 @@ static void zoom_by(int dz) {
 static void on_zoom_in(void *d) { zoom_by(1); }
 static void on_zoom_out(void *d) { zoom_by(-1); }
 
+static char toast[128];
+static gint64 toast_until;
+
+static int toast_off(void *d) { lui_redraw(); return 0; }
+
+static void show_toast(const char *text) {
+    g_strlcpy(toast, text, sizeof toast);
+    toast_until = g_get_monotonic_time() + 3 * G_USEC_PER_SEC;
+    lui_timeout_add(3100, toast_off, NULL);
+}
+
 static void on_locate(void *d) {
     follow = 1;
     if (gps.fix) {
-        if (z < 15) z = 15;
+        set_zoom(zoom_for(gps.lat, gps.acc));
         set_center(gps.lat, gps.lon);
         view_dirty = 1;
+    } else if (!gps.modem) {
+        show_toast("GPS:en är inte igång (modemet är avstängt)");
+    } else {
+        show_toast("Ingen position än – kartan centreras när den kommer");
     }
     lui_redraw();
 }
@@ -495,7 +548,7 @@ static void draw_position(cairo_t *cr, int w, int h) {
     lui_color(cr, 0xffffff);
     cairo_fill(cr);
     cairo_arc(cr, sx, sy, 10, 0, 2 * M_PI);
-    lui_color(cr, C_POS);
+    lui_color(cr, gps.approx ? 0x8a9bb0 : C_POS);   /* grey-blue = rough position */
     cairo_fill(cr);
 }
 
@@ -519,6 +572,8 @@ static void draw(cairo_t *cr, int w, int h) {
     char line[160];
     if (!gps.modem)
         snprintf(line, sizeof line, "GPS: modemet är inte igång");
+    else if (gps.fix && gps.approx)
+        snprintf(line, sizeof line, "GPS: ungefärlig position ±%.1f km · hör %d satelliter", gps.acc / 1000.0, gps.seen);
     else if (gps.fix)
         snprintf(line, sizeof line, "GPS: ±%.0f m · %d satelliter", gps.acc, gps.used ? gps.used : gps.seen);
     else
@@ -533,7 +588,16 @@ static void draw(cairo_t *cr, int w, int h) {
     double s = 88, x = w - s - 20, y = h - 3 * (s + 16) - 110;
     button(cr, x, y, s, "+", NULL, 0, on_zoom_in);
     button(cr, x, y + s + 16, s, "−", NULL, 0, on_zoom_out);
-    button(cr, x, y + 2 * (s + 16), s, "◎", "find-location-symbolic", follow && gps.fix, on_locate);
+    button(cr, x, y + 2 * (s + 16), s, "◎", "find-location-symbolic", follow, on_locate);
+
+    /* short message (e.g. locate without a fix) */
+    if (toast[0] && g_get_monotonic_time() < toast_until) {
+        double tw = w - 80;
+        int h2 = lui_text_height(toast, PT_SUB, tw - 40, LUI_WRAP);
+        double ty = h / 2.0 - h2 / 2.0 - 20;
+        lui_round_rect(cr, 40, ty, tw, h2 + 40, 16, 0x2c2c2c);
+        lui_text(cr, 60, ty + 20, tw - 40, 0, toast, PT_SUB, C_TXT, LUI_WRAP | LUI_CENTER);
+    }
 
     /* attribution (ODbL) */
     const char *attr = "© OpenStreetMap-bidragsgivare";
