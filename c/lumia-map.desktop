@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Karta
+Comment=Karta med telefonens GPS (OpenStreetMap)
+Exec=/usr/local/bin/lumia-map
+Icon=map
+Categories=Utility;Maps;
+StartupNotify=false

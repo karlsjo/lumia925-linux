@@ -7,7 +7,7 @@ LUI_PKGS = x11 xi cairo-xlib pangocairo librsvg-2.0 gio-2.0 gdk-pixbuf-2.0
 LUI_CFLAGS = $(shell pkg-config --cflags $(LUI_PKGS))
 LUI_LIBS = $(shell pkg-config --libs $(LUI_PKGS))
 
-PROGS = lumia-wifi lumia-switcher lumia-maximize lumia-emby lumia-volkeys lumia-autoscreen lumia-prio lumia-gauge lumia-powerkey lumia-touchd
+PROGS = lumia-wifi lumia-switcher lumia-maximize lumia-emby lumia-volkeys lumia-autoscreen lumia-prio lumia-gauge lumia-powerkey lumia-touchd lumia-map
 
 all: $(PROGS)
 
@@ -19,6 +19,9 @@ lumia-wifi: lumia-wifi.c lui.o lui.h
 
 lumia-switcher: lumia-switcher.c lui.o lui.h
 	$(CC) $(CFLAGS) $(LUI_CFLAGS) -o $@ lumia-switcher.c lui.o $(LUI_LIBS)
+
+lumia-map: lumia-map.c lui.o lui.h
+	$(CC) $(CFLAGS) $(LUI_CFLAGS) $(shell pkg-config --cflags libcurl) -o $@ lumia-map.c lui.o $(LUI_LIBS) $(shell pkg-config --libs libcurl) -lqrtr -lm
 
 lumia-maximize: lumia-maximize.c
 	$(CC) $(CFLAGS) -o $@ lumia-maximize.c $(shell pkg-config --libs x11)

@@ -36,6 +36,9 @@ unsigned long lui_time(void);    /* server time of the last input event (for _NE
 void lui_set_xevent_handler(void (*cb)(void *xevent));   /* every core X event (XEvent*), e.g. FocusOut */
 /* horizontal scrolling (one-finger sideways swipe via lumia-touchd), px: negative = finger moved right */
 void lui_set_hscroll_handler(void (*cb)(double dx));
+/* all finger drags (both axes, px, + = content moves left/up), e.g. a map; replaces scroll areas and
+ * the hscroll handler while set */
+void lui_set_scroll_handler(void (*cb)(double dx, double dy));
 void lui_on_signal(int signo, lui_cb cb, void *data);   /* e.g. SIGUSR1 = bring to front */
 int lui_width(void);
 int lui_height(void);

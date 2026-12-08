@@ -40,6 +40,7 @@ static void (*draw_cb)(cairo_t *, int, int);
 static int (*key_cb)(unsigned long);
 static void (*xevent_cb)(void *);
 static void (*hscroll_cb)(double dx);   /* horizontal scrolling / swipes, px (+ = content moves left) */
+static void (*scroll2d_cb)(double dx, double dy);   /* both axes (map); takes precedence */
 static int need_redraw = 1, quitting, mapped;
 static Time last_time;
 static char app_name[64];
@@ -639,6 +640,16 @@ unsigned long lui_xwindow(void) { return win; }
 unsigned long lui_time(void) { return last_time; }
 void lui_set_xevent_handler(void (*cb)(void *xevent)) { xevent_cb = cb; }
 void lui_set_hscroll_handler(void (*cb)(double dx)) { hscroll_cb = cb; }
+void lui_set_scroll_handler(void (*cb)(double dx, double dy)) { scroll2d_cb = cb; }
+
+/* a drag of (dx, dy) px; returns 1 if the 2D handler took it */
+static int scroll2d(double dx, double dy) {
+    if (!scroll2d_cb || (dx == 0 && dy == 0)) return 0;
+    if (button_down) press_cancelled = 1;
+    scroll2d_cb(dx, dy);
+    need_redraw = 1;
+    return 1;
+}
 
 int lui_width(void) { return W; }
 int lui_height(void) { return H; }
@@ -835,7 +846,8 @@ static void xi_motion(XIDeviceEvent *e) {
             if (d->v[j].number != i) continue;
             if (d->v[j].has_last) {
                 double px = (v - d->v[j].last) / d->v[j].incr * SCROLL_PX_PER_CLICK;
-                if (d->v[j].vertical) do_scroll(px);
+                if (scroll2d(d->v[j].vertical ? 0 : px, d->v[j].vertical ? px : 0)) ;
+                else if (d->v[j].vertical) do_scroll(px);
                 else if (hscroll_cb && px != 0) { if (button_down) press_cancelled = 1; hscroll_cb(px); need_redraw = 1; }
             }
             d->v[j].last = v;
@@ -875,6 +887,10 @@ static void handle_event(XEvent *ev) {
         case XI_Motion: xi_motion(e); break;
         case XI_ButtonPress:
             if (e->detail == 1) pointer_press(e->event_x, e->event_y);
+            else if (e->detail >= 4 && e->detail <= 7 && !(e->flags & XIPointerEmulated) &&
+                     scroll2d(e->detail == 6 ? -SCROLL_PX_PER_CLICK : e->detail == 7 ? SCROLL_PX_PER_CLICK : 0,
+                              e->detail == 4 ? -SCROLL_PX_PER_CLICK : e->detail == 5 ? SCROLL_PX_PER_CLICK : 0))
+                ;
             else if (e->detail >= 4 && e->detail <= 5 && !(e->flags & XIPointerEmulated))
                 do_scroll(e->detail == 4 ? -SCROLL_PX_PER_CLICK : SCROLL_PX_PER_CLICK);
             else if (e->detail >= 6 && e->detail <= 7 && !(e->flags & XIPointerEmulated) && hscroll_cb) {

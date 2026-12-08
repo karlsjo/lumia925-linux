@@ -9,6 +9,7 @@ open a window on the 918 MHz Krait and the daemons held 7-70 MB of RAM each; the
 | lumia-wifi | GUI (lui) | Wi-Fi settings, Python + GTK |
 | lumia-switcher | GUI (lui) | app switcher, Python + GTK + Wnck (was resident, 53 MB) |
 | lumia-emby | GUI (lui) | Emby client, Python + GTK |
+| lumia-map | GUI (lui) | new (2026-12-08): OpenStreetMap map + GPS via QMI LOC over QRTR (needs the modem running) |
 | lumia-maximize | X daemon | Python + Wnck (50 MB) |
 | lumia-touchd | input daemon | Python + evdev |
 | lumia-powerkey | input daemon | Python + evdev |
