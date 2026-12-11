@@ -66,6 +66,12 @@ C1=/sys/devices/system/cpu/cpu1/online
         [ "$(cat $d/name 2>/dev/null)" = spc ] && echo 0 > $d/disable
     done; echo "=== $(date) power collapse (spc) enabled") &
 
+# Modem (GPS/QMI; no SIM use): both Q6 cores + rmtfs read-only + QRTR, /usr/local/sbin/lumia-modem.
+# Started 45 s in, after spc, so a boot problem never blocks SSH. Costs no measurable idle current.
+# touch /etc/lumia-nomodem to disable. Log: /var/log/lumia-modem.log
+[ -x /usr/local/sbin/lumia-modem ] && [ ! -e /etc/lumia-nomodem ] &&
+    setsid sh -c 'sleep 45; exec /usr/local/sbin/lumia-modem start' >> /var/log/lumia-modem.log 2>&1 < /dev/null &
+
 # Speaker audio (ALSA card "Lumia925", /usr/local/bin/lumia-audio-up): started 30 s in, after CPU1 is
 # online, then plays the startup chime (/usr/local/share/sounds/lumia-startup.wav; touch
 # /etc/lumia-nostartsound to skip it). Log: /var/log/lumia-audio.log. touch /etc/lumia-noaudio to disable.

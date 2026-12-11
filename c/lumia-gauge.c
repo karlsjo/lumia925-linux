@@ -169,10 +169,15 @@ static int load(const Sample *s) {
     if (!strcmp(saved_boot, boot)) {
         x -= d;                              /* daemon restart: CC is continuous */
     } else {
-        /* after a reboot the CC may have been reset; only trust a plausible delta */
-        int ok = fabs(d) < cap;
-        if (ok) x -= d;
-        logf_("new boot: saved %.0f%%, cc delta %.0f mAh %s", 100 * saved_soc / cap, d / 1000, ok ? "applied" : "ignored");
+        /* after a reboot the CC may have been reset (a hard reset does; 2026-12-11 that gave "-465 mAh" =
+         * charged, after 1.7 h hung without charger, and the saved 71 % became 100 %). Only trust a plausible
+         * delta: less than the capacity, and a charge only with the charger in. Otherwise the saved % is stale
+         * too (unknown time and drain since), so start again from the voltage. */
+        int ok = fabs(d) < cap && (d > -20000 || s->usb);
+        logf_("new boot: saved %.0f%%, cc delta %.0f mAh %s", 100 * saved_soc / cap, d / 1000,
+              ok ? "applied" : "implausible, re-initialising");
+        if (!ok) return 0;
+        x -= d;
     }
     soc = x < 0 ? 0 : x > cap ? cap : x;
     full_anchor = jnum(j, "full_anchor", &v) ? v : NAN;

@@ -1,0 +1,39 @@
+#!/bin/sh
+# Lumia 925 modem autostart (/usr/local/sbin/lumia-modem, from /etc/local.d/start.sh):
+# rmtfs READ-ONLY (-r) on MODEM_FS1/FS2/FSG, then both modem Q6 cores (mssboot.ko) and QRTR over the
+# IPCROUTER stream channel (qrtr-smd). GPS (QMI LOC) and QMUX (/dev/rpmsg*) then work.
+# Overnight test 2026-12-08: no measurable extra idle current (123 vs 121 mA), 32/32 QMI checks ok.
+# A modem crash still resets the whole phone (no SSR). touch /etc/lumia-nomodem to disable.
+#   lumia-modem start | stop | status        Log: /var/log/lumia-modem.log, /var/log/rmtfs.log
+M=/lib/modules/$(uname -r)
+IPCR=/sys/bus/rpmsg/devices/smd:modem-edge.IPCROUTER.-1.-1
+log() { echo "lumia-modem: $*" > /dev/kmsg; echo "$(date '+%F %T') $*"; }
+
+case "$1" in
+start)
+    [ -e /etc/lumia-nomodem ] && { log "disabled (/etc/lumia-nomodem)"; exit 0; }
+    lsmod | grep -q '^mssboot' && { log "already running"; exit 0; }
+    mkdir -p /dev/disk/by-partlabel
+    ln -sf /dev/mmcblk0p22 /dev/disk/by-partlabel/modemst1
+    ln -sf /dev/mmcblk0p23 /dev/disk/by-partlabel/modemst2
+    ln -sf /dev/mmcblk0p2  /dev/disk/by-partlabel/fsg
+    modprobe qrtr-smd && modprobe rmtfs_mem || { log "modules missing"; exit 1; }
+    insmod $M/modem/mssboot.ko || { log "mssboot failed"; exit 1; }
+    for i in $(seq 1 15); do [ -e $IPCR/driver ] && break; sleep 1; done
+    [ -e $IPCR/driver ] || { log "no IPCROUTER channel after 15 s"; exit 1; }
+    pidof rmtfs >/dev/null || setsid /usr/local/bin/rmtfs -r -P -v > /var/log/rmtfs.log 2>&1 < /dev/null &
+    sleep 15
+    log "up, $(qrtr-lookup 2>/dev/null | tail -n +2 | wc -l) QRTR services"
+    ;;
+stop)
+    pkill -x rmtfs
+    lsmod | grep -q '^mssboot' && rmmod mssboot
+    log "stopped"
+    ;;
+status)
+    lsmod | grep -q '^mssboot' && echo "modem: running" || echo "modem: off"
+    pidof rmtfs >/dev/null && echo "rmtfs: up" || echo "rmtfs: down"
+    qrtr-lookup 2>/dev/null | tail -n +2 | wc -l | sed 's/^/QRTR services: /'
+    ;;
+*) echo "usage: $0 start|stop|status"; exit 2 ;;
+esac
