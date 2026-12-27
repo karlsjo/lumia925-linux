@@ -9,6 +9,8 @@ with the same chip.
 
 This is a hobby project and a working notebook, not a ready-made image.
 
+<img src="docs/lumia925.jpg" width="380" alt="A Nokia Lumia 925 running Alpine Linux, with a penguin on a processor chip as wallpaper">
+
 ## What works
 
 | Part | Status |
