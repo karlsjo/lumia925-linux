@@ -1,5 +1,5 @@
 #!/bin/bash
-# Build the C programs on the phone and install them (from C:\Users\karls\Lumia925, Git Bash):
+# Build the C programs on the phone and install them (from C:\Users\karls\karls repo\Lumia925, Git Bash):
 #   bash c/deploy.sh [host]          (default 192.168.42.1 = USB)
 # The phone has no scp/sftp: files go over ssh "cat >". Sources land in /root/lumia-c, binaries in
 # /usr/local/bin. Running daemons keep the old binary until they restart; lumia-touchd only takes effect

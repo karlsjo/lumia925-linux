@@ -1,6 +1,6 @@
 #!/bin/bash
 # Install the coulomb-counter battery gauge on the phone and start it (no reboot needed).
-# Usage (from C:\Users\karls\Lumia925, Git Bash): bash power/deploy-gauge.sh [host]   (default 192.168.0.139)
+# Usage (from C:\Users\karls\karls repo\Lumia925, Git Bash): bash power/deploy-gauge.sh [host]   (default 192.168.0.139)
 H=root@${1:-192.168.0.139}
 set -e
 cd "$(dirname "$0")/.."

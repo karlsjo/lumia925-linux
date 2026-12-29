@@ -13,7 +13,7 @@ MODS="drivers/net/wireguard/wireguard.ko net/ipv4/udp_tunnel.ko net/ipv6/ip6_udp
       lib/crypto/libchacha20poly1305.ko lib/crypto/libcurve25519.ko lib/crypto/libpoly1305.ko"
 mkdir -p "$D"
 W=$(echo "$D" | sed 's|^/\([a-z]\)/|/mnt/\1/|')
-MSYS_NO_PATHCONV=1 wsl -d Ubuntu-24.04 -u root bash -c "cd $O && cp $(echo $MODS) $W/ && cat include/config/kernel.release"
+MSYS_NO_PATHCONV=1 wsl -d Ubuntu-24.04 -u root bash -c "cd $O && cp $(echo $MODS) '$W/' && cat include/config/kernel.release"
 ssh $H 'mkdir -p /lib/modules/$(uname -r)/extra/net'
 for f in "$D"/*.ko; do ssh $H "cat > /lib/modules/\$(uname -r)/extra/net/${f##*/}" < "$f"; done
 ssh $H 'depmod -a && modprobe wireguard && apk add wireguard-tools && wg --version'
